@@ -46,6 +46,14 @@ pub struct ScanResult {
     pub diagnostics: Vec<ScanDiagnostic>,
 }
 
+pub fn read_state_key(project: Option<&str>, scope: Scope, id: &str, trash: bool) -> String {
+    let base = match scope {
+        Scope::Global => format!("global:{id}"),
+        Scope::Project => format!("project:{}:{id}", project.unwrap_or("")),
+    };
+    if trash { format!("trash:{base}") } else { base }
+}
+
 pub fn scope_dir(root: &Path, ctx_project: Option<&str>, scope: Scope) -> Result<PathBuf> {
     match scope {
         Scope::Global => Ok(root.join("global")),
@@ -442,7 +450,7 @@ pub fn scan_with_diagnostics(ctx: &crate::contracts::Context, trash: bool) -> Re
                 false
             };
 
-            let state_key = format!("{}:{stem}", scope.as_str());
+            let state_key = read_state_key(ctx.project.as_deref(), scope, stem, false);
             let needs_read = if trash {
                 false
             } else {
@@ -546,11 +554,7 @@ pub fn read_inner(
 
     // Record last read revision in session state (NO body stored).
     let mut session = load_session_state(&root, &ctx.session);
-    let key = if trash {
-        format!("trash:{}:{}", item.scope.as_str(), item.id)
-    } else {
-        format!("{}:{}", item.scope.as_str(), item.id)
-    };
+    let key = read_state_key(ctx.project.as_deref(), item.scope, &item.id, trash);
     session.last_read.insert(key, revision.clone());
     session.project = ctx.project.clone();
     save_session_state(&root, &ctx.session, &session);

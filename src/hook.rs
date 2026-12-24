@@ -1,9 +1,10 @@
 use crate::contracts::{BINDING_FIELD, Result};
 use crate::host::{issue_binding, normalize_tool_name};
 use crate::scope::resolve_project;
+use crate::session::PendingDelivery;
 use serde_json::{Map, Value, json};
-use std::io::{self, Read};
-use std::path::PathBuf;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
 
 pub fn run() -> Result<()> {
     let mut raw = String::new();
@@ -19,15 +20,32 @@ pub fn run() -> Result<()> {
         })?
     };
 
-    let output = handle_event(&payload)?;
+    let (output, confirm) = handle_event_with_confirm(&payload)?;
     let encoded = serde_json::to_string(&output).map_err(|e| {
         crate::contracts::CuenibError::io(format!("failed to serialize hook output: {e}"))
     })?;
-    println!("{encoded}");
+    let mut stdout = io::stdout().lock();
+    writeln!(stdout, "{encoded}")
+        .and_then(|_| stdout.flush())
+        .map_err(|e| crate::contracts::CuenibError::io(format!("failed to write stdout: {e}")))?;
+
+    if let Some((session_id, pending)) = confirm {
+        let _ = crate::session::confirm_delivery(&session_id, &pending);
+    }
     Ok(())
 }
 
 pub fn handle_event(payload: &Value) -> Result<Value> {
+    let (output, confirm) = handle_event_with_confirm(payload)?;
+    if let Some((session_id, pending)) = confirm {
+        crate::session::confirm_delivery(&session_id, &pending)?;
+    }
+    Ok(output)
+}
+
+fn handle_event_with_confirm(
+    payload: &Value,
+) -> Result<(Value, Option<(String, PendingDelivery)>)> {
     let event = payload
         .get("hookEventName")
         .and_then(|v| v.as_str())
@@ -35,8 +53,8 @@ pub fn handle_event(payload: &Value) -> Result<Value> {
 
     match event {
         "PreInvocation" => handle_pre_invocation(payload),
-        "PreToolUse" => handle_pre_tool_use(payload),
-        _ => Ok(json!({})),
+        "PreToolUse" => Ok((handle_pre_tool_use(payload)?, None)),
+        _ => Ok((json!({}), None)),
     }
 }
 
@@ -52,10 +70,70 @@ pub fn extract_roots(payload: &Value) -> Vec<PathBuf> {
     roots
 }
 
-fn handle_pre_invocation(_payload: &Value) -> Result<Value> {
-    // Task 2: root check only; full bounded catalog delivery will be implemented in Task 3.
-    let _ = crate::host::ensure_root_initialized()?;
-    Ok(json!({}))
+fn resolve_payload_project(payload: &Value) -> Result<Option<String>> {
+    let roots = extract_roots(payload);
+    if !roots.is_empty() {
+        return resolve_project(&roots, None);
+    }
+    let cwd = payload
+        .get("cwd")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match cwd {
+        Some(c) => resolve_project(&[], Some(Path::new(c))),
+        None => Ok(None),
+    }
+}
+
+fn handle_pre_invocation(payload: &Value) -> Result<(Value, Option<(String, PendingDelivery)>)> {
+    let session_id = payload
+        .get("conversationId")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let Some(session_id) = session_id else {
+        return Ok((json!({}), None));
+    };
+
+    if let Err(err) = crate::host::ensure_root_initialized() {
+        if err.code == "ROOT_CONFLICT" {
+            return Ok((
+                json!({
+                    "injectSteps": [{
+                        "systemMessage": {
+                            "systemMessage": format!("Cuenib ROOT_CONFLICT: {}", err.message)
+                        }
+                    }]
+                }),
+                None,
+            ));
+        }
+        return Err(err);
+    }
+
+    let project = resolve_payload_project(payload)?;
+    let ctx = crate::contracts::Context {
+        session: session_id.to_string(),
+        project,
+    };
+    let entries = crate::catalog::scan(&ctx)?;
+    let invocation_num = payload.get("invocationNum").and_then(|v| v.as_u64());
+    let outcome = crate::session::plan_delivery(&ctx, &entries, invocation_num)?;
+
+    match outcome.message {
+        Some(msg) => Ok((
+            json!({
+                "injectSteps": [{
+                    "systemMessage": {
+                        "systemMessage": msg
+                    }
+                }]
+            }),
+            outcome.pending.map(|p| (session_id.to_string(), p)),
+        )),
+        None => Ok((json!({}), None)),
+    }
 }
 
 fn handle_pre_tool_use(payload: &Value) -> Result<Value> {
@@ -74,8 +152,7 @@ fn handle_pre_tool_use(payload: &Value) -> Result<Value> {
     let raw_name = tool_call.get("name").and_then(|v| v.as_str()).unwrap_or("");
     let tool_args = tool_call.get("args").cloned().unwrap_or_else(|| json!({}));
 
-    let roots = extract_roots(payload);
-    let project = resolve_project(&roots, None)?;
+    let project = resolve_payload_project(payload)?;
 
     if raw_name == "call_mcp_tool" {
         let server_name = tool_args

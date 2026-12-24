@@ -27,7 +27,9 @@ pub fn create_temp_dir(label: &str) -> PathBuf {
 pub struct Fixture {
     pub base_dir: PathBuf,
     pub home_dir: PathBuf,
+    #[allow(dead_code)]
     pub workspace_dir: PathBuf,
+    #[allow(dead_code)]
     pub default_session: String,
     pub mcp_cwd: PathBuf,
     mcp: Option<McpProc>,
@@ -171,6 +173,7 @@ impl Fixture {
         }))
     }
 
+    #[allow(dead_code)]
     pub fn call(&mut self, tool: &str, args: Value) -> Value {
         let session = self.default_session.clone();
         let ws = vec![self.workspace_dir.clone()];

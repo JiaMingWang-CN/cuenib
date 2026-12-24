@@ -112,15 +112,20 @@ impl CuenibServer {
         match name {
             "memory_list" => {
                 let trash = args.get("trash").and_then(|v| v.as_bool()).unwrap_or(false);
+                let cursor = args.get("cursor").and_then(|v| v.as_str());
                 match catalog::scan_with_diagnostics(&ctx, trash) {
-                    Ok(scan) => Self::json_ok(json!({
-                        "items": scan.entries,
-                        "diagnostics": scan.diagnostics,
-                        "warn": false,
-                        "remainingNames": 0,
-                        "remainingDescriptions": 0,
-                        "next": Value::Null
-                    })),
+                    Ok(scan) => match crate::index::page(&scan.entries, cursor) {
+                        Ok(p) => Self::json_ok(json!({
+                            "items": p.items,
+                            "diagnostics": scan.diagnostics,
+                            "warn": p.warn,
+                            "remainingNames": p.remaining_names,
+                            "remainingDescriptions": p.remaining_descriptions,
+                            "next": p.next,
+                            "renderedBytes": p.rendered_bytes
+                        })),
+                        Err(err) => Self::json_err(&err),
+                    },
                     Err(err) => Self::json_err(&err),
                 }
             }
