@@ -1,0 +1,22 @@
+# Rust / Cargo build outputs
+/target/
+/dist/
+**/*.pdb
+**/*.rs.bk
+
+# Temporary and OS files
+*.tmp
+*.bak
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Local environment / secrets
+.env
+.env.*
+*.pem
+*.key
+
+# IDE scratch
+.vscode/
+.idea/
