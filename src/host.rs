@@ -1,0 +1,362 @@
+use crate::contracts::{
+    BINDING_FIELD, CONVERSATION_META_KEY, Context, CuenibError, ROOT_FORMAT, ROOT_MARKER_FILE,
+    ROOT_VERSION, Result, RootMarker,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const BINDING_TTL_SECS: u64 = 120;
+const BINDING_CLEANUP_AGE_SECS: u64 = 600;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BindingRecord {
+    pub session_id: String,
+    pub tool_name: String,
+    pub project: Option<String>,
+    pub args_hash: String,
+    pub expires_at_epoch_secs: u64,
+}
+
+pub fn now_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub fn home_dir() -> Result<PathBuf> {
+    if let Some(profile) = std::env::var_os("USERPROFILE").filter(|s| !s.is_empty()) {
+        return Ok(PathBuf::from(profile));
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|s| !s.is_empty()) {
+        return Ok(PathBuf::from(home));
+    }
+    Err(CuenibError::io("cannot determine user home directory"))
+}
+
+pub fn cuenib_root() -> Result<PathBuf> {
+    Ok(home_dir()?.join(".gemini").join("cuenib"))
+}
+
+pub fn ensure_root_initialized() -> Result<PathBuf> {
+    let root = cuenib_root()?;
+    let marker_path = root.join(ROOT_MARKER_FILE);
+
+    if marker_path.exists() {
+        let bytes = fs::read(&marker_path)
+            .map_err(|_| CuenibError::root_conflict("failed to read cuenib root marker"))?;
+        let marker: RootMarker = serde_json::from_slice(&bytes)
+            .map_err(|_| CuenibError::root_conflict("invalid cuenib root marker"))?;
+        if marker.format != ROOT_FORMAT || marker.version != ROOT_VERSION {
+            return Err(CuenibError::root_conflict(
+                "unsupported cuenib storage root version",
+            ));
+        }
+        let global_dir = root.join("global");
+        if !global_dir.exists() {
+            fs::create_dir_all(&global_dir)
+                .map_err(|_| CuenibError::io("failed to create global memory directory"))?;
+        }
+        return Ok(root);
+    }
+
+    if root.exists() {
+        let mut entries = fs::read_dir(&root)
+            .map_err(|_| CuenibError::root_conflict("cannot inspect storage root"))?;
+        if entries.next().is_some() {
+            return Err(CuenibError::root_conflict(
+                "storage root is non-empty and missing cuenib.root.json",
+            ));
+        }
+    }
+
+    fs::create_dir_all(root.join("global"))
+        .map_err(|_| CuenibError::io("failed to initialize cuenib global directory"))?;
+    fs::create_dir_all(root.join("projects"))
+        .map_err(|_| CuenibError::io("failed to initialize cuenib projects directory"))?;
+    fs::create_dir_all(root.join("runtime").join("bindings"))
+        .map_err(|_| CuenibError::io("failed to initialize runtime bindings directory"))?;
+    fs::create_dir_all(root.join("runtime").join("sessions"))
+        .map_err(|_| CuenibError::io("failed to initialize runtime sessions directory"))?;
+
+    let marker = RootMarker {
+        format: ROOT_FORMAT.to_string(),
+        version: ROOT_VERSION,
+    };
+    let bytes = serde_json::to_vec_pretty(&marker)
+        .map_err(|_| CuenibError::io("failed to serialize root marker"))?;
+    let tmp = root.join(format!(
+        "{ROOT_MARKER_FILE}.tmp.{}",
+        random_hex(8).unwrap_or_else(|_| std::process::id().to_string())
+    ));
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .map_err(|_| CuenibError::io("failed to write root marker temp file"))?;
+    f.write_all(&bytes)
+        .and_then(|_| f.sync_all())
+        .map_err(|_| CuenibError::io("failed to flush root marker"))?;
+    drop(f);
+    if fs::rename(&tmp, &marker_path).is_err() {
+        let _ = fs::remove_file(&tmp);
+        if marker_path.exists() {
+            return ensure_root_initialized();
+        }
+        return Err(CuenibError::io("failed to finalize root marker"));
+    }
+    Ok(root)
+}
+
+pub fn sha256_hex(data: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    hex_encode(&hasher.finalize())
+}
+
+pub fn hex_encode(bytes: &[u8]) -> String {
+    const LUT: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(LUT[(b >> 4) as usize] as char);
+        out.push(LUT[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+pub fn random_hex(num_bytes: usize) -> Result<String> {
+    let mut buf = vec![0u8; num_bytes];
+    getrandom::fill(&mut buf).map_err(|_| CuenibError::io("failed to generate random token"))?;
+    Ok(hex_encode(&buf))
+}
+
+pub fn is_valid_token(token: &str) -> bool {
+    token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub fn normalize_tool_name(name: &str) -> Option<&str> {
+    let stripped = name
+        .strip_prefix("mcp_cuenib_")
+        .or_else(|| name.strip_prefix("cuenib_"))
+        .unwrap_or(name);
+    match stripped {
+        "memory_list" | "memory_read" | "memory_write" | "memory_forget" | "memory_restore" => {
+            Some(stripped)
+        }
+        _ => None,
+    }
+}
+
+/// Recursively sorts JSON object keys and strips `_cuenibBinding` at the top level.
+pub fn canonical_args_hash(args: &Value) -> String {
+    let normalized = match args {
+        Value::Object(map) => {
+            let mut filtered = Map::new();
+            for (k, v) in map {
+                if k == BINDING_FIELD {
+                    continue;
+                }
+                filtered.insert(k.clone(), canonicalize_json(v));
+            }
+            let mut keys: Vec<String> = filtered.keys().cloned().collect();
+            keys.sort();
+            let mut sorted = Map::new();
+            for k in keys {
+                if let Some(v) = filtered.remove(&k) {
+                    sorted.insert(k, v);
+                }
+            }
+            Value::Object(sorted)
+        }
+        other => canonicalize_json(other),
+    };
+    let bytes = serde_json::to_vec(&normalized).unwrap_or_default();
+    sha256_hex(&bytes)
+}
+
+fn canonicalize_json(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let mut out = Map::new();
+            for k in keys {
+                out.insert(k.clone(), canonicalize_json(&map[k]));
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(canonicalize_json).collect()),
+        other => other.clone(),
+    }
+}
+
+pub fn issue_binding(
+    session_id: &str,
+    tool_name: &str,
+    project: Option<&str>,
+    args: &Value,
+) -> Result<String> {
+    let root = ensure_root_initialized()?;
+    let bindings_dir = root.join("runtime").join("bindings");
+    fs::create_dir_all(&bindings_dir)
+        .map_err(|_| CuenibError::io("failed to create runtime bindings directory"))?;
+
+    cleanup_expired_bindings(&bindings_dir);
+
+    let normalized_tool = normalize_tool_name(tool_name)
+        .ok_or_else(|| CuenibError::invalid_input("unsupported cuenib tool name"))?;
+    let token = random_hex(32)?;
+    let record = BindingRecord {
+        session_id: session_id.to_string(),
+        tool_name: normalized_tool.to_string(),
+        project: project.map(ToOwned::to_owned),
+        args_hash: canonical_args_hash(args),
+        expires_at_epoch_secs: now_epoch_secs().saturating_add(BINDING_TTL_SECS),
+    };
+    let data = serde_json::to_vec(&record)
+        .map_err(|_| CuenibError::io("failed to serialize binding record"))?;
+    let target = bindings_dir.join(format!("{token}.json"));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&target)
+        .map_err(|_| CuenibError::io("failed to create binding record"))?;
+    file.write_all(&data)
+        .and_then(|_| file.sync_all())
+        .map_err(|_| CuenibError::io("failed to flush binding record"))?;
+    Ok(token)
+}
+
+fn cleanup_expired_bindings(dir: &Path) {
+    let now = now_epoch_secs();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        let age = SystemTime::now()
+            .duration_since(modified)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if age > BINDING_CLEANUP_AGE_SECS || (age > BINDING_TTL_SECS && now > 0) {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+/// Validates and atomically consumes a one-time binding produced by `PreToolUse`.
+///
+/// Expected input shape:
+/// ```json
+/// {
+///   "toolName": "memory_list",
+///   "arguments": { ... },
+///   "_meta": { "antigravity.google/conversation_id": "..." }
+/// }
+/// ```
+pub fn bind(input: &Value) -> Result<Context> {
+    let session_id = input
+        .get("_meta")
+        .and_then(|m| m.get(CONVERSATION_META_KEY))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| CuenibError::untrusted("missing current conversation session id"))?;
+
+    let raw_tool = input
+        .get("toolName")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| CuenibError::untrusted("missing tool name"))?;
+    let tool_name = normalize_tool_name(raw_tool)
+        .ok_or_else(|| CuenibError::untrusted("unrecognized cuenib tool name"))?;
+
+    let arguments = input
+        .get("arguments")
+        .ok_or_else(|| CuenibError::untrusted("missing tool arguments"))?;
+    let token = arguments
+        .get(BINDING_FIELD)
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| CuenibError::untrusted("missing PreToolUse binding token"))?;
+
+    if !is_valid_token(token) {
+        return Err(CuenibError::untrusted("invalid binding token format"));
+    }
+
+    let root = ensure_root_initialized()?;
+    let bindings_dir = root.join("runtime").join("bindings");
+    let binding_path = bindings_dir.join(format!("{token}.json"));
+    let claim_path = bindings_dir.join(format!(
+        "{token}.claimed.{}",
+        random_hex(8).unwrap_or_else(|_| std::process::id().to_string())
+    ));
+
+    // Atomically claim the binding file so concurrent or replayed calls cannot reuse it.
+    if fs::rename(&binding_path, &claim_path).is_err() {
+        return Err(CuenibError::untrusted(
+            "missing, expired, or already-used binding token",
+        ));
+    }
+
+    let bytes = fs::read(&claim_path);
+    let _ = fs::remove_file(&claim_path);
+    let bytes = bytes.map_err(|_| CuenibError::untrusted("failed to consume binding token"))?;
+
+    let record: BindingRecord = serde_json::from_slice(&bytes)
+        .map_err(|_| CuenibError::untrusted("corrupt binding record"))?;
+
+    if now_epoch_secs() > record.expires_at_epoch_secs {
+        return Err(CuenibError::untrusted("binding token has expired"));
+    }
+    if record.session_id != session_id {
+        return Err(CuenibError::untrusted(
+            "binding token does not belong to this session",
+        ));
+    }
+    if record.tool_name != tool_name {
+        return Err(CuenibError::untrusted(
+            "binding token does not match this tool",
+        ));
+    }
+    let actual_hash = canonical_args_hash(arguments);
+    if record.args_hash != actual_hash {
+        return Err(CuenibError::untrusted(
+            "binding token does not match tool arguments",
+        ));
+    }
+
+    Ok(Context {
+        session: session_id.to_string(),
+        project: record.project,
+    })
+}
+
+pub fn strip_internal_fields(args: &Value) -> Value {
+    match args {
+        Value::Object(map) => {
+            let mut out = Map::new();
+            for (k, v) in map {
+                if k == BINDING_FIELD {
+                    continue;
+                }
+                out.insert(k.clone(), v.clone());
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}

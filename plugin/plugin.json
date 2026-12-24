@@ -1,0 +1,12 @@
+{
+  "name": "cuenib",
+  "displayName": "Cuenib",
+  "version": "0.1.0",
+  "description": "Local long-term memory plugin for Antigravity Desktop and CLI on Windows.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "记住当前项目使用 pnpm 作为包管理器",
+    "列出当前项目和全局已保存的记忆目录",
+    "查看并整理不再需要的旧记忆"
+  ]
+}

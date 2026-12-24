@@ -1,0 +1,23 @@
+{
+  "cuenib": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": ".\\bin\\cuenib.exe hook",
+        "timeout": 10
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": ".*memory_(list|read|write|forget|restore)$|call_mcp_tool",
+        "hooks": [
+          {
+            "type": "command",
+            "command": ".\\bin\\cuenib.exe hook",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

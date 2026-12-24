@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "cuenib": {
+      "command": "./bin/cuenib.exe",
+      "cwd": "${PLUGIN_ROOT}",
+      "args": ["mcp"]
+    }
+  }
+}

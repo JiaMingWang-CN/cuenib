@@ -1,0 +1,195 @@
+mod common;
+
+use common::Fixture;
+use serde_json::json;
+
+#[test]
+fn empty_store_succeeds_from_different_cwd() {
+    let mut fx = Fixture::new("empty-cwd");
+    let other_cwd = fx.base_dir.join("other cwd 中文");
+    std::fs::create_dir_all(&other_cwd).unwrap();
+    fx.mcp_cwd = other_cwd;
+
+    let res = fx.call("memory_list", json!({}));
+    assert_ne!(res["isError"], json!(true), "unexpected error: {res}");
+    assert_eq!(res["items"], json!([]));
+    assert!(fx.root_dir().join("cuenib.root.json").is_file());
+    assert!(fx.root_dir().join("global").is_dir());
+}
+
+#[test]
+fn missing_forged_replayed_and_tampered_bindings_are_untrusted() {
+    let mut fx = Fixture::new("untrusted");
+    let ws = vec![fx.workspace_dir.clone()];
+
+    // Missing session _meta
+    let no_meta = fx.call_raw(None, "memory_list", json!({}));
+    assert_eq!(no_meta["isError"], json!(true));
+    assert_eq!(no_meta["code"], "UNTRUSTED");
+
+    // Missing binding (simulates PreToolUse hook failure / exit 7)
+    let no_bind = fx.call_raw(Some("sess-a"), "memory_list", json!({}));
+    assert_eq!(no_bind["isError"], json!(true));
+    assert_eq!(no_bind["code"], "UNTRUSTED");
+
+    // Forged binding
+    let forged = fx.call_raw(
+        Some("sess-a"),
+        "memory_list",
+        json!({ "_cuenibBinding": "deadbeef" }),
+    );
+    assert_eq!(forged["isError"], json!(true));
+    assert_eq!(forged["code"], "UNTRUSTED");
+
+    // Issue legitimate binding for sess-a
+    let hook_out = fx.pre_tool_use("sess-a", &ws, "memory_list", &json!({}));
+    let token = hook_out["overwrite"]["_cuenibBinding"]
+        .as_str()
+        .expect("binding token")
+        .to_string();
+
+    // Cross-session use of sess-a's token by sess-b fails (and consumes or rejects)
+    let wrong_session = fx.call_raw(
+        Some("sess-b"),
+        "memory_list",
+        json!({ "_cuenibBinding": token }),
+    );
+    assert_eq!(wrong_session["isError"], json!(true));
+    assert_eq!(wrong_session["code"], "UNTRUSTED");
+
+    // Valid call succeeds, replay fails
+    let hook2 = fx.pre_tool_use("sess-a", &ws, "memory_list", &json!({}));
+    let token2 = hook2["overwrite"]["_cuenibBinding"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let ok = fx.call_raw(
+        Some("sess-a"),
+        "memory_list",
+        json!({ "_cuenibBinding": token2 }),
+    );
+    assert_ne!(ok["isError"], json!(true), "expected ok: {ok}");
+    let replay = fx.call_raw(
+        Some("sess-a"),
+        "memory_list",
+        json!({ "_cuenibBinding": token2 }),
+    );
+    assert_eq!(replay["isError"], json!(true));
+    assert_eq!(replay["code"], "UNTRUSTED");
+
+    // Tampered business args rejected
+    let hook3 = fx.pre_tool_use("sess-a", &ws, "memory_list", &json!({}));
+    let token3 = hook3["overwrite"]["_cuenibBinding"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let tampered = fx.call_raw(
+        Some("sess-a"),
+        "memory_list",
+        json!({ "_cuenibBinding": token3, "cursor": "injected" }),
+    );
+    assert_eq!(tampered["isError"], json!(true));
+    assert_eq!(tampered["code"], "UNTRUSTED");
+
+    // Expired binding rejected
+    let hook4 = fx.pre_tool_use("sess-a", &ws, "memory_list", &json!({}));
+    let token4 = hook4["overwrite"]["_cuenibBinding"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let bind_path = fx
+        .root_dir()
+        .join("runtime")
+        .join("bindings")
+        .join(format!("{token4}.json"));
+    let mut rec: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&bind_path).unwrap()).unwrap();
+    rec["expiresAtEpochSecs"] = json!(1);
+    std::fs::write(&bind_path, serde_json::to_vec(&rec).unwrap()).unwrap();
+    let expired = fx.call_raw(
+        Some("sess-a"),
+        "memory_list",
+        json!({ "_cuenibBinding": token4 }),
+    );
+    assert_eq!(expired["isError"], json!(true));
+    assert_eq!(expired["code"], "UNTRUSTED");
+}
+
+#[test]
+fn same_mcp_process_handles_two_sessions_independently() {
+    let mut fx = Fixture::new("two-sessions");
+    let ws1 = fx.base_dir.join("repo-1");
+    let ws2 = fx.base_dir.join("repo-2");
+    std::fs::create_dir_all(&ws1).unwrap();
+    std::fs::create_dir_all(&ws2).unwrap();
+
+    let r1 = fx.call_bound("sess-1", &[ws1], "memory_list", json!({}));
+    let pid1 = fx.mcp_pid();
+    let r2 = fx.call_bound("sess-2", &[ws2], "memory_list", json!({}));
+    let pid2 = fx.mcp_pid();
+
+    assert_eq!(pid1, pid2, "expected single shared MCP process");
+    assert_ne!(r1["isError"], json!(true), "r1 failed: {r1}");
+    assert_ne!(r2["isError"], json!(true), "r2 failed: {r2}");
+}
+
+#[test]
+fn wrapped_call_mcp_tool_binding_and_no_decision_override() {
+    let mut fx = Fixture::new("wrapped");
+    let ws = vec![fx.workspace_dir.clone()];
+
+    // Other server's call_mcp_tool is untouched
+    let other = fx.hook(json!({
+        "hookEventName": "PreToolUse",
+        "conversationId": "sess-w",
+        "workspacePaths": [fx.workspace_dir.to_string_lossy()],
+        "toolCall": {
+            "id": "tc-other",
+            "name": "call_mcp_tool",
+            "args": {
+                "ServerName": "other-server",
+                "ToolName": "memory_list",
+                "Arguments": {}
+            }
+        }
+    }));
+    assert_eq!(other, json!({}));
+
+    // Wrapped cuenib call_mcp_tool overwrites Arguments object with _cuenibBinding
+    let wrapped = fx.hook(json!({
+        "hookEventName": "PreToolUse",
+        "conversationId": "sess-w",
+        "workspacePaths": [fx.workspace_dir.to_string_lossy()],
+        "toolCall": {
+            "id": "tc-wrap",
+            "name": "call_mcp_tool",
+            "args": {
+                "ServerName": "cuenib",
+                "ToolName": "memory_list",
+                "Arguments": {}
+            }
+        }
+    }));
+    assert!(wrapped.get("decision").is_none(), "must not emit decision");
+    assert!(wrapped.get("force_ask").is_none());
+    let bound_args = wrapped["overwrite"]["Arguments"].clone();
+    assert!(bound_args["_cuenibBinding"].is_string());
+
+    // Calling MCP with the bound args succeeds
+    let res = fx.call_raw(Some("sess-w"), "memory_list", bound_args);
+    assert_ne!(res["isError"], json!(true), "wrapped call failed: {res}");
+
+    // Model-supplied turbo / approved flags must not bypass binding checks
+    let fake_turbo = fx.call_raw(
+        Some("sess-w"),
+        "memory_list",
+        json!({ "turbo": true, "approved": true }),
+    );
+    assert_eq!(fake_turbo["isError"], json!(true));
+    assert_eq!(fake_turbo["code"], "UNTRUSTED");
+
+    // PreToolUse must also work for direct prefixed tool name
+    let prefixed = fx.pre_tool_use("sess-w", &ws, "mcp_cuenib_memory_list", &json!({}));
+    assert!(prefixed["overwrite"]["_cuenibBinding"].is_string());
+    assert!(prefixed.get("decision").is_none());
+}
