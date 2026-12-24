@@ -234,6 +234,13 @@ impl CuenibServer {
             Ok(ctx) => ctx,
             Err(err) => return Self::json_err(&err),
         };
+        if let Some(obj) = args.as_object()
+            && (obj.contains_key("turbo") || obj.contains_key("approved"))
+        {
+            return Self::json_err(&CuenibError::invalid_input(
+                "forbidden authorization override field",
+            ));
+        }
 
         match name {
             "memory_list" => {

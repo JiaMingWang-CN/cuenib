@@ -331,4 +331,18 @@ fn pre_invocation_lifecycle_dedup_switch_recovery_and_summary_stale() {
         .as_str()
         .expect("expected recovery re-delivery when pendingDelivery is true");
     assert!(recover_msg.contains("note-a"));
+
+    // 2 -> 0 invalidation notice when both entries are removed
+    fs::remove_file(global_dir.join("note-a.md")).unwrap();
+    fs::remove_file(global_dir.join("note-b.md")).unwrap();
+    let h_empty = fx.hook(json!({
+        "hookEventName": "PreInvocation",
+        "conversationId": "sess-l",
+        "workspacePaths": [ws2.to_string_lossy()],
+        "invocationNum": 0
+    }));
+    let empty_msg = h_empty["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .expect("expected 2->0 invalidation notice");
+    assert!(empty_msg.contains("移除 2"), "got: {empty_msg}");
 }

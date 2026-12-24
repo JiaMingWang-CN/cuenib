@@ -9,13 +9,13 @@
 | Crate | 版本 / 需求 | 许可 | 选择依据 |
 | --- | --- | --- | --- |
 | `rmcp` | `3.17.0` (`server`, `transport-io`) | Apache-2.0 | 官方 Rust MCP SDK，支持 `RequestContext.meta` 读取 `_meta` 会话 ID |
-| `tokio` | `1` (`rt`, `io-std`, `macros`) | MIT | 仅在 `cuenib mcp` 构建单线程运行时；`cuenib hook` 纯同步运行 |
-| `serde` | `1.0` (`derive`) | MIT OR Apache-2.0 | 标准序列化框架 |
-| `serde_json` | `1.0` | MIT OR Apache-2.0 | JSON-RPC、Hook 协议与目录字节精确测量 |
-| `serde-saphyr` | `3.1` (`serialize`, `deserialize`) | MIT OR Apache-2.0 | 受维护、panic-free 的 Serde YAML 1.2 解析器，替代已废弃的 `serde_yaml`/`serde_yml` |
-| `sha2` | `0.11` | MIT OR Apache-2.0 | 文件原始字节指纹、参数摘要、项目标识与目录摘要 |
-| `getrandom` | `0.4` (`std`) | MIT OR Apache-2.0 | 一次性绑定令牌与回收站批次随机数 |
-| `windows-sys` | `0.101` | MIT OR Apache-2.0 | Win32 `LockFileEx`、`CreateFileW(FILE_SHARE_READ)`、`GetFinalPathNameByHandleW`、`GetFileInformationByHandle`、`SetFileInformationByHandle`、`MoveFileExW` |
+| `tokio` | `1.55.0` (`rt`, `io-std`, `macros`) | MIT | 仅在 `cuenib mcp` 构建单线程运行时；`cuenib hook` 纯同步运行 |
+| `serde` | `1.0.230` (`derive`) | MIT OR Apache-2.0 | 标准序列化框架 |
+| `serde_json` | `1.0.157` | MIT OR Apache-2.0 | JSON-RPC、Hook 协议与目录字节精确测量 |
+| `serde-saphyr` | `3.1.0` (`serialize`, `deserialize`) | MIT OR Apache-2.0 | 受维护、panic-free 的 Serde YAML 1.2 解析器，替代已废弃的 `serde_yaml`/`serde_yml` |
+| `sha2` | `0.11.3` | MIT OR Apache-2.0 | 文件原始字节指纹、参数摘要、项目标识与目录摘要 |
+| `getrandom` | `0.4.4` (`std`) | MIT OR Apache-2.0 | 一次性绑定令牌与回收站批次随机数 |
+| `windows-sys` | `0.101.0` | MIT OR Apache-2.0 | Win32 `LockFileEx`、`CreateFileW(FILE_SHARE_READ)`、`GetFinalPathNameByHandleW`、`GetFileInformationByHandle`、`SetFileInformationByHandle`、`MoveFileExW` |
 
 ## 2. 自动化门禁与集成测试矩阵
 
@@ -55,7 +55,7 @@
 ## 4. 候选包与运行库检查
 
 - 本地候选归档：`dist/cuenib-windows-x64.zip`（不提交、不发布）
-- SHA-256：`6c9b6ac45b1690cae3f72f1b09c09481dbe6ce72061f4b9cc3591091c8ca0b97`
+- SHA-256：`5b3f39d35b8ce70bdbe7a3e8baae6d78d3e5c820a140a18a869d732ac56b060d`
 - PE 导入 DLL：`kernel32.dll`, `api-ms-win-core-synch-l1-2-0.dll`, `ntdll.dll`, `bcryptprimitives.dll`, `KERNEL32.dll`, `VCRUNTIME140.dll`, `api-ms-win-crt-math-l1-1-0.dll`, `api-ms-win-crt-string-l1-1-0.dll`, `api-ms-win-crt-runtime-l1-1-0.dll`, `api-ms-win-crt-stdio-l1-1-0.dll`, `api-ms-win-crt-locale-l1-1-0.dll`, `api-ms-win-crt-heap-l1-1-0.dll`
 - 结论：无 Node、Python 或 Rust 运行时依赖；目标 Windows 需系统常见的 VC++ 运行库（`VCRUNTIME140.dll`）。
 
