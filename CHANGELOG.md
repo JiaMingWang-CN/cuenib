@@ -1,6 +1,6 @@
 # Cuenib 变更记录
 
-## 未发布（v0.1.0 本地候选版）
+## v0.1.0 (2026-12-24)
 
 - **本地可构建插件实现（Task 1–6）**：
   - 初始化独立本地 Git 仓库、`Cargo.toml` / `Cargo.lock`、`.github/workflows/windows.yml` 与 `scripts/check-package.ps1`、`scripts/measure-hook.ps1`。
@@ -12,6 +12,11 @@
   - 实现带唯一 `trashId` 的同域回收站、版本化恢复、合并先写后软删规则与显式精确永久删除。
   - 补充 `tests/{host,read,index,write,trash,roundtrip}.rs` 共 19 项多进程集成测试、`docs/acceptance.md` 验收记录及贡献/安全/行为准则文档与模板。
   - 同步中英文 `README.md` / `README.en.md`（优先通过 Agent 维护记忆、权限限制与恢复说明、MITNC-1.0 源码可见声明）。
-  - 注意：尚未公开发布，真实 AGY Desktop 与交互式 CLI 实机验收待授权后执行。
+  - 注意：无 `VCRUNTIME140.dll` 精简 Windows 容器仍待验证。
+- **真实 AGY 宿主实机验收与命名空间兼容修复**：
+  - 安装至 `%USERPROFILE%\.gemini\config\plugins\cuenib\` 并通过 `agy plugin validate --strict`、`agy plugin list --json` 与 Desktop `GetAllPlugins` 发现。
+  - 修复真实宿主将插件 MCP Server 命名为 `cuenib_cuenib` 导致 `PreToolUse` 跳过签发绑定的问题（`src/hook.rs`、`src/host.rs`、`tests/host.rs` 回归测试）。
+  - 更新 `plugin/rules/AGENTS.md` 写入条件，明确支持主动保存明确且可复用的偏好、项目约定、纠错与已验证经验。
+  - 完成真实 AGY CLI `1.6.4` 与 AGY Desktop `44.9.1` 双向同步、关联工作树召回、跨项目隔离、手改合并、软遗忘/恢复、默认拒绝、Turbo + 显式拒绝（`mcp(cuenib_cuenib/memory_write)`）及 Desktop 人工交互单次同意/拒绝弹窗实测。
 - 项目正式定名为 Cuenib，中英文 README 采用「回笔」标志。
 - 设计规格和实施计划统一使用插件标识 `cuenib`、命令 `cuenib hook` 和 `cuenib mcp`，以及记忆根目录 `~/.gemini/cuenib/`。插件未迁移或清理任何旧数据。

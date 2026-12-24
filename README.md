@@ -7,7 +7,7 @@
 
 [English](README.en.md)
 
-Cuenib 是面向 Windows 上 Antigravity Desktop 和 CLI 的本地长期记忆插件。当前已完成 `v0.1.0` 本地候选版实现、19 项多进程集成测试、Hook 基准测量及 AGY CLI 1.6.4 `agy plugin validate --strict` 校验；**尚未公开发布，真实 Desktop 与交互式 CLI 跨端实机验收待授权后执行**。详见 [验收记录](docs/acceptance.md)。
+Cuenib 是面向 Windows 上 Antigravity Desktop 和 CLI 的本地长期记忆插件。`v0.1.0` 已完成 19 项多进程集成测试、Hook 基准测量，以及本机真实 **AGY CLI 1.6.4** 与 **AGY Desktop 44.9.1** 实机验收（含双向同步、工作树共享、跨项目隔离、手改合并、软遗忘/恢复、权限拒绝边界与 Desktop 人工交互单次同意/拒绝弹窗）；无 `VCRUNTIME140.dll` 精简容器环境仍待独立核验。详见 [验收记录](docs/acceptance.md)。
 
 目标是让 Agent 在新会话中延续个人偏好、项目约定和经过验证的经验，减少重复纠正。每条记忆由名称、摘要和 Markdown 正文组成。先看目录（16 KiB 有界分页），需要时再按需读取正文。
 
@@ -20,6 +20,12 @@ Cuenib 是面向 Windows 上 Antigravity Desktop 和 CLI 的本地长期记忆�
   - `projects/<项目标识>/`：按本地 Git 公共目录（或非仓库根路径）隔离的项目记忆
   - 每个作用域包含独立回收站 `.trash/`。
   - Cuenib 不会自动迁移或清理任何旧记忆库；遇到未知非空目录或未知格式版本会返回 `ROOT_CONFLICT` 并拒绝覆盖。
+
+## 安装（Windows x64）
+
+1. 前往 [GitHub Releases](https://github.com/JiaMingWang-CN/cuenib/releases) 下载 `cuenib-windows-x64.zip` 与 `cuenib-windows-x64.zip.sha256` 并核对校验和。
+2. 将压缩包内容解压到 `%USERPROFILE%\.gemini\config\plugins\cuenib\`（升级时若 Desktop 正在运行且占用 `bin\cuenib.exe`，请先重启 Desktop 或重命名旧文件后再覆盖）。
+3. 可通过 `agy plugin validate "$env:USERPROFILE\.gemini\config\plugins\cuenib" --strict` 验证清单与文件完整性。
 
 ## 本地构建与验包
 

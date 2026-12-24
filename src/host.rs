@@ -143,7 +143,9 @@ pub fn is_valid_token(token: &str) -> bool {
 
 pub fn normalize_tool_name(name: &str) -> Option<&str> {
     let stripped = name
-        .strip_prefix("mcp_cuenib_")
+        .strip_prefix("mcp_cuenib_cuenib_")
+        .or_else(|| name.strip_prefix("cuenib_cuenib_"))
+        .or_else(|| name.strip_prefix("mcp_cuenib_"))
         .or_else(|| name.strip_prefix("cuenib_"))
         .unwrap_or(name);
     match stripped {

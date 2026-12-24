@@ -7,7 +7,7 @@
 
 [简体中文](README.md)
 
-Cuenib is a local long-term memory plugin for Antigravity Desktop and CLI on Windows. The `v0.1.0` local candidate build is implemented and verified by 19 multi-process integration tests, hook latency benchmarks, and `agy plugin validate --strict` on AGY CLI 1.6.4. **It has not been published, and live interactive Desktop/CLI cross-client acceptance is still pending authorization.** See [docs/acceptance.md](docs/acceptance.md).
+Cuenib is a local long-term memory plugin for Antigravity Desktop and CLI on Windows. `v0.1.0` has passed 19 multi-process integration tests, hook latency benchmarks, `agy plugin validate --strict`, and live local acceptance on **AGY CLI 1.6.4** and **AGY Desktop 44.9.1** (including bidirectional sync, worktree sharing, cross-project isolation, manual-edit merge, soft trash/restore, permission-deny boundaries, and manual Desktop allow-once/deny approval prompts). Clean minimal Windows container checks without `VCRUNTIME140.dll` remain pending. See [docs/acceptance.md](docs/acceptance.md).
 
 The goal is to carry personal preferences, project conventions and verified lessons into new sessions so users can avoid repeating corrections. Each memory has a name, a summary and a Markdown body. The agent sees a bounded directory first (16 KiB paginated) and reads full bodies on demand.
 
@@ -20,6 +20,12 @@ The goal is to carry personal preferences, project conventions and verified less
   - `projects/<project-id>/`: project memories isolated by local Git common directory (or canonical non-git root)
   - Each scope has its own `.trash/` directory.
   - Cuenib never migrates or cleans up legacy memory stores; unknown non-empty roots or unsupported format versions return `ROOT_CONFLICT` without overwriting anything.
+
+## Installation (Windows x64)
+
+1. Download `cuenib-windows-x64.zip` and `cuenib-windows-x64.zip.sha256` from [GitHub Releases](https://github.com/JiaMingWang-CN/cuenib/releases) and verify the SHA-256 checksum.
+2. Extract the archive contents into `%USERPROFILE%\.gemini\config\plugins\cuenib\` (when upgrading while Desktop keeps `bin\cuenib.exe` locked, restart Desktop or rename the old executable first).
+3. Optionally verify with `agy plugin validate "$env:USERPROFILE\.gemini\config\plugins\cuenib" --strict`.
 
 ## Building and verifying locally
 

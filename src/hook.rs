@@ -159,7 +159,7 @@ fn handle_pre_tool_use(payload: &Value) -> Result<Value> {
             .get("ServerName")
             .and_then(|v| v.as_str())
             .unwrap_or("");
-        if server_name != "cuenib" {
+        if server_name != "cuenib" && server_name != "cuenib_cuenib" {
             return Ok(json!({}));
         }
         let target_tool = tool_args

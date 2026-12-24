@@ -1,8 +1,8 @@
-# Cuenib 验收记录（v0.1.0 本地候选版）
+# Cuenib 验收记录（v0.1.0 正式发布版）
 
 日期：2026-12-24。基线：[设计规格 v1.3](specs/2026-12-24-cuenib-design.md) · [实施计划](plans/2026-12-24-cuenib.md) · [Task 0 实验](validation/2026-12-24-windows.md)。
 
-> 当前仅生成本地候选包，**未执行安装到真实宿主、未执行推送、打标签或公开发布**。所有自动化测试均在独立临时主目录（隔离 `USERPROFILE` / `HOME`）与虚构样本下运行，未触碰个人记忆库。
+> **状态更新（2026-12-24）**：已在当前 Windows 本机安装至 `%USERPROFILE%\.gemini\config\plugins\cuenib\` 并完成真实 **AGY CLI 1.6.4** 与 **AGY Desktop 44.9.1** 实机验收（含实机发现并修复的 `cuenib_cuenib` 宿主命名空间兼容缺陷）；已准备 `v0.1.0` 正式发布。所有测试均在隔离临时仓库或专用测试条目下运行，测试完毕后已清理临时数据，未触碰个人记忆库。
 
 ## 1. 直接依赖清单（对应 `Cargo.lock`）
 
@@ -31,7 +31,7 @@
    - `tests/write.rs`（4 passed）：排他创建与大小写别名冲突（`EXISTS`）、完全相同内容去重（`unchanged`）、同名异内容（`NAME_CONFLICT`）、敏感内容拦截（`SENSITIVE_CONTENT`）、未读拒写（`PRECONDITION_REQUIRED`）、手工编辑合并与旧版本竞争（`CONFLICT`）、`FILE_SHARE_READ` 拦截外部直写与改名替换、硬链接拒绝（`UNSAFE_REPLACE`）、写后外部改写触发 `VERIFY_FAILED` 且不回滚、`.tx-*` 孤儿恢复
    - `tests/trash.rs`（2 passed）：同 ID 连续软遗忘生成不同 `trashId`、独立读取两版本原文、指定 `trashId` 恢复与重名 `EXISTS` 保留回收条目、通配符与空 `reason` 拒绝、合并先写后软删失败保留双方、永久清除指定回收条目、歧义域 `SCOPE_DENIED`、`PreToolUse` 不注入 `allow`/`force_ask`
    - `tests/roundtrip.rs`（2 passed）：Desktop→CLI（关联 worktree 子目录）共享读取、独立仓库隔离与旧域 `SCOPE_DENIED`、手改→合并→软遗忘→恢复闭环、模拟安装/升级/卸载保留用户数据、缺失 `bin/cuenib.exe` 或 `rules/AGENTS.md` 时验包脚本失败
-5. `cargo build --release --locked`：通过（`target/release/cuenib.exe`，4,945,408 bytes）
+5. `cargo build --release --locked`：通过（`target/release/cuenib.exe`，4,930,048 bytes）
 6. `pwsh -File scripts/check-package.ps1`：通过
    - 中文 + 空格临时目录双入口烟测（5 工具齐全：`memory_list`、`memory_read`、`memory_write`、`memory_forget`、`memory_restore`）
    - `agy plugin validate <staged> --strict`：通过（`skills 0 · agents 0 · rules 1 · hooks 1 · mcpServers 1 · sidecars 0 · themes 0`，0 error / 0 warning）
@@ -54,22 +54,56 @@
 
 ## 4. 候选包与运行库检查
 
-- 本地候选归档：`dist/cuenib-windows-x64.zip`（不提交、不发布）
-- SHA-256：`5b3f39d35b8ce70bdbe7a3e8baae6d78d3e5c820a140a18a869d732ac56b060d`
-- PE 导入 DLL：`kernel32.dll`, `api-ms-win-core-synch-l1-2-0.dll`, `ntdll.dll`, `bcryptprimitives.dll`, `KERNEL32.dll`, `VCRUNTIME140.dll`, `api-ms-win-crt-math-l1-1-0.dll`, `api-ms-win-crt-string-l1-1-0.dll`, `api-ms-win-crt-runtime-l1-1-0.dll`, `api-ms-win-crt-stdio-l1-1-0.dll`, `api-ms-win-crt-locale-l1-1-0.dll`, `api-ms-win-crt-heap-l1-1-0.dll`
+- 发布归档：`dist/cuenib-windows-x64.zip`（不提交至 Git，随 GitHub Release `v0.1.0` 分发）
+- SHA-256：`8783c9debb03cf12ce56c34effa8971e7104e9f77ab85ae15ca221a80fe9d5de`
+- PE 导入 DLL：`api-ms-win-core-synch-l1-2-0.dll`, `kernel32.dll`, `ntdll.dll`, `bcryptprimitives.dll`, `KERNEL32.dll`, `VCRUNTIME140.dll`, `api-ms-win-crt-math-l1-1-0.dll`, `api-ms-win-crt-string-l1-1-0.dll`, `api-ms-win-crt-runtime-l1-1-0.dll`, `api-ms-win-crt-stdio-l1-1-0.dll`, `api-ms-win-crt-locale-l1-1-0.dll`, `api-ms-win-crt-heap-l1-1-0.dll`
 - 结论：无 Node、Python 或 Rust 运行时依赖；目标 Windows 需系统常见的 VC++ 运行库（`VCRUNTIME140.dll`）。
 
-## 5. 支持矩阵与待验证项
+## 5. 真实 AGY 宿主实机验收（2026-12-24）
+
+安装路径：`%USERPROFILE%\.gemini\config\plugins\cuenib\`  
+发现校验：
+- `agy plugin validate --strict`：通过（`skills 0 · agents 0 · rules 1 · hooks 1 · mcpServers 1 · sidecars 0 · themes 0`，0 error / 0 warning）
+- `agy plugin list --json`：`cuenib` 已启用（`rules: ["AGENTS.md"]`, `mcpServers: ["cuenib"]`, `hooks: ["cuenib"]`）
+- Desktop `GetAllPlugins`：`cuenib` 已启用（`disabled: false`, `hooks: true`, `mcp: ["cuenib_cuenib"]`）
+
+### 实机发现并修复的兼容缺陷
+
+- **问题**：真实 AGY 宿主按 `<plugin>_<server>` 命名插件 MCP Server，因此 `call_mcp_tool` 传入 `ServerName: "cuenib_cuenib"`（而非 `"cuenib"`）。修复前首次 CLI 1.6.4 探针触发 `PreToolUse` 跳过签发绑定，MCP 返回 `{"code":"UNTRUSTED","message":"missing PreToolUse binding token"}`。
+- **修复**：先在 `tests/host.rs` 新增 `ServerName: "cuenib_cuenib"` 与 `mcp_cuenib_cuenib_memory_list` 回归断言并确认失败，再修改 `src/hook.rs`（同时接受 `"cuenib"` 与 `"cuenib_cuenib"`）和 `src/host.rs`（优先剥离 `mcp_cuenib_cuenib_` / `cuenib_cuenib_` 前缀），重跑全部六项全检通过（19/19 集成测试）。
+- **Windows 升级说明**：Desktop 常驻 MCP 进程时会锁定 `bin/cuenib.exe`；热替换需先重命名旧 EXE 再复制新版，重启 Desktop 或重开插件后可移除旧备份文件。
+
+### 逐项实测结果
+
+| 宿主 / 版本 | 启动方式 | 验收场景 | 实测结果 |
+| --- | --- | --- | --- |
+| AGY CLI `1.6.4` | `--no-server --model gemini-4-neon-low --dangerously-skip-permissions` | 首次 `memory_list` 探针（`repo-alpha`） | 通过（返回空目录，`cuenib.root.json` 初始化成功） |
+| AGY CLI `1.6.4` | 同上 | 用例 A：写入 `pnpm` 纠错记忆（`repo-alpha`） | 通过（先 `memory_list` 去重，再 `memory_write` 落盘 `package-manager-pnpm.md`） |
+| AGY CLI `1.6.4` | 同上 | 用例 B：关联工作树新会话（`repo-alpha-wt`） | 通过——**写入**已落盘；**曝光** `PreInvocation` 注入目录；**按需读取** Agent 主动 `memory_read`；**实际行动**首次回答直接使用 `pnpm install` / `pnpm add` / `pnpm run` |
+| AGY CLI `1.6.4` | 同上 | 用例 C：跨项目隔离（`repo-beta`） | 通过（`memory_list` 为空，`memory_read` 返回 `NOT_FOUND`） |
+| AGY CLI `1.6.4` | 同上 | 用例 D1：手工追加 `pnpm dlx` 后合并 `pnpm exec` | 通过（保留 `pnpm dlx`、合并 `pnpm exec` 并同步更新摘要） |
+| AGY CLI `1.6.4` | 同上 | 用例 D2：软遗忘至 `.trash/` | 通过（移入 `.trash/package-manager-pnpm__1798120311-2d7f0b92.md`） |
+| AGY CLI `1.6.4` | 同上 | 用例 D3：按 `trashId` 恢复 | 通过（查回收站→读记录→恢复回活动目录，354 B） |
+| AGY CLI `1.6.4` | 无 `--dangerously-skip-permissions` | 用例 E1：默认无界面拒绝 | 通过（自动拒绝，`perm-deny-default.md` 未创建） |
+| AGY CLI `1.6.4` | `--dangerously-skip-permissions --settings '{"permissions":{"deny":["mcp(cuenib_cuenib/memory_write)"]}}'` | 用例 E2：Turbo + 显式拒绝 | 通过（宿主拦截，`perm-deny-explicit-2.md` 未创建；注：早期误用 `:` 分隔未命中） |
+| AGY CLI `1.6.4` | `-r <convId>` 续聊 | 用例 F：恢复会话显式重列 | 通过（`memory_list` 成功且对更新后的条目正确返回 `needsRead: true`） |
+| AGY Desktop `44.9.1` | `ConversationService/CreateConversation`（`model: "flash"`） | Desktop 写入 `cuenib-live-e2e-sync`（`pnpm-desktop-v1`） | 通过（`memory_list` → `PreToolUse` 注入绑定 → `memory_write` 落盘） |
+| AGY Desktop `44.9.1` ↔ CLI `1.6.4` | 同一本地 Git 仓库 | Desktop 写 → CLI 读并改 `pnpm-cli-v2` → Desktop 曝光并读 | 通过（CLI 读取 `pnpm-desktop-v1` 并更新为 `pnpm-cli-v2`；两个 Desktop 会话的 `PreInvocation` 均实时曝光最新摘要，第 2 个会话 `memory_read` 读到 `pnpm-cli-v2`） |
+| AGY Desktop `44.9.1` | 人工交互权限弹窗 | 单次同意（`manual-approval-allow`） | 通过（用户选择允许后执行成功，返回 `status: "created"`，磁盘文件存在） |
+| AGY Desktop `44.9.1` | 人工交互权限弹窗 | 单次拒绝（`manual-approval-deny`） | 通过（用户点击 No/拒绝后宿主拦截，返回 `user denied permission for mcp(cuenib_cuenib/memory_write)`，未进入 MCP，磁盘无 `manual-approval-deny.md`） |
+
+## 6. 支持矩阵与待验证项
 
 | 项目 | 状态 |
 | --- | --- |
 | Windows x64 MSVC 构建与双入口烟测（含中文/空格路径） | 已通过自动化验证 |
-| AGY CLI 1.6.4 `agy plugin validate --strict` | 已通过 |
-| 真实 AGY CLI 交互对话（含 Turbo / 显式拒绝 / 压缩后重列） | **待授权实机验收** |
-| 真实 AGY Desktop 交互弹窗与 Desktop ↔ CLI 跨端实机同步 | **待授权实机验收** |
+| AGY CLI 1.6.4 `agy plugin validate --strict` | 已通过（含安装目录校验） |
+| 真实 AGY CLI 1.6.4 端到端实机验收（读写/隔离/合并/回收站/权限/续聊） | 已通过实机验收 |
+| 真实 AGY Desktop 44.9.1 实机验收与 Desktop ↔ CLI 双向同步 | 已通过实机验收 |
+| Desktop UI 人工交互权限弹窗（单次同意/单次拒绝） | 已通过实机人工交互验收 |
 | 无 `VCRUNTIME140.dll` 的全新精简 Windows 容器启动验证 | **待验证** |
 
-## 6. 已知限制
+## 7. 已知限制
 
 - **纯工具级授权无法区分参数**：部分宿主授权策略以工具名为粒度放行（例如统一允许 `memory_forget`），无法区分 `permanent=false`（软遗忘）与 `permanent=true`（永久删除）分别弹窗。插件不绕过宿主权限，也通过 `rules/AGENTS.md` 约束 Agent 仅在用户明确要求永久删除特定对象时才传 `permanent=true`。
 - **同账户进程边界**：`PreToolUse` → MCP 一次性绑定防的是串会话、重放与 Hook 故障，不能防御拥有同一 Windows 账户完整文件权限的恶意进程。

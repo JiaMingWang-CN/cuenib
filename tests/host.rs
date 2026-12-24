@@ -192,4 +192,42 @@ fn wrapped_call_mcp_tool_binding_and_no_decision_override() {
     let prefixed = fx.pre_tool_use("sess-w", &ws, "mcp_cuenib_memory_list", &json!({}));
     assert!(prefixed["overwrite"]["_cuenibBinding"].is_string());
     assert!(prefixed.get("decision").is_none());
+
+    // Real AGY host namespaces plugin MCP servers as `<plugin>_<server>` ("cuenib_cuenib")
+    let wrapped_ns = fx.hook(json!({
+        "hookEventName": "PreToolUse",
+        "conversationId": "sess-w",
+        "workspacePaths": [fx.workspace_dir.to_string_lossy()],
+        "toolCall": {
+            "id": "tc-wrap-ns",
+            "name": "call_mcp_tool",
+            "args": {
+                "ServerName": "cuenib_cuenib",
+                "ToolName": "memory_list",
+                "Arguments": {}
+            }
+        }
+    }));
+    assert!(
+        wrapped_ns.get("decision").is_none(),
+        "must not emit decision"
+    );
+    let bound_ns_args = wrapped_ns["overwrite"]["Arguments"].clone();
+    assert!(
+        bound_ns_args["_cuenibBinding"].is_string(),
+        "expected binding for ServerName=cuenib_cuenib, got: {wrapped_ns}"
+    );
+    let res_ns = fx.call_raw(Some("sess-w"), "memory_list", bound_ns_args);
+    assert_ne!(
+        res_ns["isError"],
+        json!(true),
+        "namespaced wrapped call failed: {res_ns}"
+    );
+
+    let prefixed_ns = fx.pre_tool_use("sess-w", &ws, "mcp_cuenib_cuenib_memory_list", &json!({}));
+    assert!(
+        prefixed_ns["overwrite"]["_cuenibBinding"].is_string(),
+        "expected binding for mcp_cuenib_cuenib_memory_list, got: {prefixed_ns}"
+    );
+    assert!(prefixed_ns.get("decision").is_none());
 }
