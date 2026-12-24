@@ -1,7 +1,9 @@
 use crate::contracts::{BINDING_FIELD, Result};
 use crate::host::{issue_binding, normalize_tool_name};
+use crate::scope::resolve_project;
 use serde_json::{Map, Value, json};
 use std::io::{self, Read};
+use std::path::PathBuf;
 
 pub fn run() -> Result<()> {
     let mut raw = String::new();
@@ -38,9 +40,20 @@ pub fn handle_event(payload: &Value) -> Result<Value> {
     }
 }
 
+pub fn extract_roots(payload: &Value) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(arr) = payload.get("workspacePaths").and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                roots.push(PathBuf::from(s));
+            }
+        }
+    }
+    roots
+}
+
 fn handle_pre_invocation(_payload: &Value) -> Result<Value> {
-    // Task 1: keep hook strictly conforming to PreInvocationHookResult.
-    // Full bounded catalog delivery will be implemented in Task 3.
+    // Task 2: root check only; full bounded catalog delivery will be implemented in Task 3.
     let _ = crate::host::ensure_root_initialized()?;
     Ok(json!({}))
 }
@@ -60,6 +73,9 @@ fn handle_pre_tool_use(payload: &Value) -> Result<Value> {
     };
     let raw_name = tool_call.get("name").and_then(|v| v.as_str()).unwrap_or("");
     let tool_args = tool_call.get("args").cloned().unwrap_or_else(|| json!({}));
+
+    let roots = extract_roots(payload);
+    let project = resolve_project(&roots, None)?;
 
     if raw_name == "call_mcp_tool" {
         let server_name = tool_args
@@ -81,12 +97,16 @@ fn handle_pre_tool_use(payload: &Value) -> Result<Value> {
             _ => Map::new(),
         };
         inner_args.remove(BINDING_FIELD);
-        let token = issue_binding(
+        let token = match issue_binding(
             session_id,
             norm_tool,
-            None,
+            project.as_deref(),
             &Value::Object(inner_args.clone()),
-        )?;
+        ) {
+            Ok(tok) => tok,
+            Err(err) if err.code == "ROOT_CONFLICT" => return Ok(json!({})),
+            Err(err) => return Err(err),
+        };
         inner_args.insert(BINDING_FIELD.to_string(), Value::String(token));
         return Ok(json!({
             "overwrite": {
@@ -99,7 +119,11 @@ fn handle_pre_tool_use(payload: &Value) -> Result<Value> {
         return Ok(json!({}));
     };
     let clean_args = crate::host::strip_internal_fields(&tool_args);
-    let token = issue_binding(session_id, norm_tool, None, &clean_args)?;
+    let token = match issue_binding(session_id, norm_tool, project.as_deref(), &clean_args) {
+        Ok(tok) => tok,
+        Err(err) if err.code == "ROOT_CONFLICT" => return Ok(json!({})),
+        Err(err) => return Err(err),
+    };
     Ok(json!({
         "overwrite": {
             BINDING_FIELD: token

@@ -28,12 +28,56 @@ impl CuenibError {
         Self::new("UNTRUSTED", message)
     }
 
+    pub fn scope_denied(message: impl Into<String>) -> Self {
+        Self::new("SCOPE_DENIED", message)
+    }
+
     pub fn root_conflict(message: impl Into<String>) -> Self {
         Self::new("ROOT_CONFLICT", message)
     }
 
     pub fn invalid_input(message: impl Into<String>) -> Self {
         Self::new("INVALID_INPUT", message)
+    }
+
+    pub fn not_found(message: impl Into<String>) -> Self {
+        Self::new("NOT_FOUND", message)
+    }
+
+    pub fn exists(message: impl Into<String>) -> Self {
+        Self::new("EXISTS", message)
+    }
+
+    pub fn name_conflict(message: impl Into<String>) -> Self {
+        Self::new("NAME_CONFLICT", message)
+    }
+
+    pub fn precondition_required(message: impl Into<String>) -> Self {
+        Self::new("PRECONDITION_REQUIRED", message)
+    }
+
+    pub fn conflict(message: impl Into<String>) -> Self {
+        Self::new("CONFLICT", message)
+    }
+
+    pub fn verify_failed(message: impl Into<String>) -> Self {
+        Self::new("VERIFY_FAILED", message)
+    }
+
+    pub fn unsafe_replace(message: impl Into<String>) -> Self {
+        Self::new("UNSAFE_REPLACE", message)
+    }
+
+    pub fn stale_cursor(message: impl Into<String>) -> Self {
+        Self::new("STALE_CURSOR", message)
+    }
+
+    pub fn sensitive_content(message: impl Into<String>) -> Self {
+        Self::new("SENSITIVE_CONTENT", message)
+    }
+
+    pub fn corrupt_file(message: impl Into<String>) -> Self {
+        Self::new("CORRUPT_FILE", message)
     }
 
     pub fn io(message: impl Into<String>) -> Self {
@@ -62,6 +106,15 @@ impl std::error::Error for CuenibError {}
 pub enum Scope {
     Global,
     Project,
+}
+
+impl Scope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Scope::Global => "global",
+            Scope::Project => "project",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -110,7 +163,7 @@ pub struct Record {
     pub body: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RootMarker {
     pub format: String,

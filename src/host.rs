@@ -5,6 +5,7 @@ use crate::contracts::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -343,6 +344,60 @@ pub fn bind(input: &Value) -> Result<Context> {
         session: session_id.to_string(),
         project: record.project,
     })
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionState {
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub last_read: BTreeMap<String, String>,
+    #[serde(default)]
+    pub delivered_digest: Option<String>,
+    #[serde(default)]
+    pub delivered_entries: BTreeMap<String, String>,
+    #[serde(default)]
+    pub pending_delivery: bool,
+    #[serde(default)]
+    pub invalidated_project: Option<String>,
+}
+
+pub fn session_state_path(root: &Path, session_id: &str) -> PathBuf {
+    let key = sha256_hex(session_id.as_bytes());
+    root.join("runtime")
+        .join("sessions")
+        .join(format!("{}.json", &key[..32]))
+}
+
+pub fn load_session_state(root: &Path, session_id: &str) -> SessionState {
+    let path = session_state_path(root, session_id);
+    fs::read(&path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_session_state(root: &Path, session_id: &str, state: &SessionState) {
+    let dir = root.join("runtime").join("sessions");
+    if fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let path = session_state_path(root, session_id);
+    let Ok(bytes) = serde_json::to_vec(state) else {
+        return;
+    };
+    let tmp = dir.join(format!(
+        "{}.tmp.{}",
+        sha256_hex(session_id.as_bytes())
+            .chars()
+            .take(12)
+            .collect::<String>(),
+        random_hex(4).unwrap_or_else(|_| std::process::id().to_string())
+    ));
+    if fs::write(&tmp, bytes).is_ok() && fs::rename(&tmp, &path).is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
 }
 
 pub fn strip_internal_fields(args: &Value) -> Value {

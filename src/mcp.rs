@@ -1,4 +1,5 @@
-use crate::contracts::{CuenibError, Result};
+use crate::catalog;
+use crate::contracts::{CuenibError, MemoryRef, Result, Scope};
 use crate::host::bind;
 use rmcp::ErrorData as McpError;
 use rmcp::handler::server::ServerHandler;
@@ -37,13 +38,47 @@ impl CuenibServer {
         }))
         .expect("valid memory_list schema");
 
-        vec![Tool::new(
-            Cow::Borrowed("memory_list"),
-            Cow::Borrowed(
-                "List bounded memory directory entries for the current project and global scopes without bodies.",
+        let memory_read_schema = serde_json::from_value::<Map<String, Value>>(json!({
+            "type": "object",
+            "required": ["scope", "id"],
+            "properties": {
+                "scope": {
+                    "type": "string",
+                    "enum": ["global", "project"]
+                },
+                "id": {
+                    "type": "string",
+                    "description": "Memory ID (filename stem without .md), or trashId when trash=true."
+                },
+                "trash": {
+                    "type": "boolean",
+                    "description": "When true, read from the current scope trash."
+                },
+                "_cuenibBinding": {
+                    "type": "string",
+                    "description": "Internal field injected by the Cuenib PreToolUse hook. Do not set manually."
+                }
+            },
+            "additionalProperties": false
+        }))
+        .expect("valid memory_read schema");
+
+        vec![
+            Tool::new(
+                Cow::Borrowed("memory_list"),
+                Cow::Borrowed(
+                    "List bounded memory directory entries for the current project and global scopes without bodies.",
+                ),
+                Arc::new(memory_list_schema),
             ),
-            Arc::new(memory_list_schema),
-        )]
+            Tool::new(
+                Cow::Borrowed("memory_read"),
+                Cow::Borrowed(
+                    "Read a specific memory entry's full Markdown body and current revision fingerprint.",
+                ),
+                Arc::new(memory_read_schema),
+            ),
+        ]
     }
 
     fn json_ok(value: Value) -> CallToolResponse {
@@ -59,28 +94,63 @@ impl CuenibServer {
     }
 
     fn dispatch(&self, name: &str, args: Value, meta: &Map<String, Value>) -> CallToolResponse {
+        if let Err(err) = crate::host::ensure_root_initialized()
+            && err.code == "ROOT_CONFLICT"
+        {
+            return Self::json_err(&err);
+        }
         let bind_input = json!({
             "toolName": name,
             "arguments": args,
             "_meta": meta,
         });
-        let _ctx = match bind(&bind_input) {
+        let ctx = match bind(&bind_input) {
             Ok(ctx) => ctx,
             Err(err) => return Self::json_err(&err),
         };
 
         match name {
             "memory_list" => {
-                if let Err(err) = crate::host::ensure_root_initialized() {
-                    return Self::json_err(&err);
+                let trash = args.get("trash").and_then(|v| v.as_bool()).unwrap_or(false);
+                match catalog::scan_with_diagnostics(&ctx, trash) {
+                    Ok(scan) => Self::json_ok(json!({
+                        "items": scan.entries,
+                        "diagnostics": scan.diagnostics,
+                        "warn": false,
+                        "remainingNames": 0,
+                        "remainingDescriptions": 0,
+                        "next": Value::Null
+                    })),
+                    Err(err) => Self::json_err(&err),
                 }
-                Self::json_ok(json!({
-                    "items": [],
-                    "warn": false,
-                    "remainingNames": 0,
-                    "remainingDescriptions": 0,
-                    "next": Value::Null
-                }))
+            }
+            "memory_read" => {
+                let scope = match args.get("scope").and_then(|v| v.as_str()) {
+                    Some("global") => Scope::Global,
+                    Some("project") => Scope::Project,
+                    _ => {
+                        return Self::json_err(&CuenibError::invalid_input(
+                            "scope must be 'global' or 'project'",
+                        ));
+                    }
+                };
+                let Some(id) = args.get("id").and_then(|v| v.as_str()) else {
+                    return Self::json_err(&CuenibError::invalid_input("missing memory id"));
+                };
+                let trash = args.get("trash").and_then(|v| v.as_bool()).unwrap_or(false);
+                let item = MemoryRef {
+                    scope,
+                    id: id.to_string(),
+                };
+                match catalog::read_inner(&ctx, &item, trash) {
+                    Ok(record) => match serde_json::to_value(record) {
+                        Ok(val) => Self::json_ok(val),
+                        Err(_) => {
+                            Self::json_err(&CuenibError::io("failed to serialize memory record"))
+                        }
+                    },
+                    Err(err) => Self::json_err(&err),
+                }
             }
             _ => Self::json_err(&CuenibError::invalid_input("unknown tool")),
         }
