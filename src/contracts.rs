@@ -191,3 +191,37 @@ pub struct WriteResult {
     pub revision: String,
     pub status: String,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Forget {
+    pub scope: Scope,
+    pub id: String,
+    pub base: String,
+    pub reason: String,
+    #[serde(default)]
+    pub permanent: bool,
+    #[serde(default)]
+    pub trash: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Restore {
+    pub scope: Scope,
+    pub id: String,
+    pub base: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Removal {
+    pub scope: Scope,
+    pub id: String,
+    pub revision: String,
+    pub permanent: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trash_id: Option<String>,
+    pub status: String,
+}

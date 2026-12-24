@@ -102,6 +102,72 @@ impl CuenibServer {
         }))
         .expect("valid memory_write schema");
 
+        let memory_forget_schema = serde_json::from_value::<Map<String, Value>>(json!({
+            "type": "object",
+            "required": ["scope", "id", "base", "reason"],
+            "properties": {
+                "scope": {
+                    "type": "string",
+                    "enum": ["global", "project"]
+                },
+                "id": {
+                    "type": "string",
+                    "description": "Exact memory ID (or specific trashId when trash=true)."
+                },
+                "base": {
+                    "type": "string",
+                    "description": "Revision returned by memory_read in this session."
+                },
+                "reason": {
+                    "type": "string",
+                    "description": "Reason for forgetting or permanently deleting."
+                },
+                "permanent": {
+                    "type": "boolean",
+                    "description": "Default false (moves to recoverable trash). Set true only when explicitly requested."
+                },
+                "trash": {
+                    "type": "boolean",
+                    "description": "When true, target a specific entry inside the current scope trash."
+                },
+                "_cuenibBinding": {
+                    "type": "string",
+                    "description": "Internal field injected by the Cuenib PreToolUse hook. Do not set manually."
+                }
+            },
+            "additionalProperties": false
+        }))
+        .expect("valid memory_forget schema");
+
+        let memory_restore_schema = serde_json::from_value::<Map<String, Value>>(json!({
+            "type": "object",
+            "required": ["scope", "id", "base", "reason"],
+            "properties": {
+                "scope": {
+                    "type": "string",
+                    "enum": ["global", "project"]
+                },
+                "id": {
+                    "type": "string",
+                    "description": "Specific trashId returned by memory_list(trash=true)."
+                },
+                "base": {
+                    "type": "string",
+                    "description": "Revision returned by memory_read(trash=true) in this session."
+                },
+                "reason": {
+                    "type": "string",
+                    "description": "Reason for restoring this entry."
+                },
+                "_cuenibBinding": {
+                    "type": "string",
+                    "description": "Internal field injected by the Cuenib PreToolUse hook. Do not set manually."
+                }
+            },
+            "additionalProperties": false
+        }))
+        .expect("valid memory_restore schema");
+
         vec![
             Tool::new(
                 Cow::Borrowed("memory_list"),
@@ -123,6 +189,20 @@ impl CuenibServer {
                     "Create a new memory (expectAbsent=true) or update an existing one using the revision from memory_read (base).",
                 ),
                 Arc::new(memory_write_schema),
+            ),
+            Tool::new(
+                Cow::Borrowed("memory_forget"),
+                Cow::Borrowed(
+                    "Soft-delete a memory into scope trash (default) or permanently delete a specific entry when permanent=true.",
+                ),
+                Arc::new(memory_forget_schema),
+            ),
+            Tool::new(
+                Cow::Borrowed("memory_restore"),
+                Cow::Borrowed(
+                    "Restore a specific trash entry back into active scope without overwriting existing IDs.",
+                ),
+                Arc::new(memory_restore_schema),
             ),
         ]
     }
@@ -247,6 +327,83 @@ impl CuenibServer {
                         Ok(val) => Self::json_ok(val),
                         Err(_) => {
                             Self::json_err(&CuenibError::io("failed to serialize write result"))
+                        }
+                    },
+                    Err(err) => Self::json_err(&err),
+                }
+            }
+            "memory_forget" => {
+                let scope = match args.get("scope").and_then(|v| v.as_str()) {
+                    Some("global") => Scope::Global,
+                    Some("project") => Scope::Project,
+                    _ => {
+                        return Self::json_err(&CuenibError::invalid_input(
+                            "scope must be 'global' or 'project'",
+                        ));
+                    }
+                };
+                let (Some(id), Some(base), Some(reason)) = (
+                    args.get("id").and_then(|v| v.as_str()),
+                    args.get("base").and_then(|v| v.as_str()),
+                    args.get("reason").and_then(|v| v.as_str()),
+                ) else {
+                    return Self::json_err(&CuenibError::invalid_input(
+                        "memory_forget requires scope, id, base, and reason",
+                    ));
+                };
+                let permanent = args
+                    .get("permanent")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let trash = args.get("trash").and_then(|v| v.as_bool()).unwrap_or(false);
+                let req = crate::contracts::Forget {
+                    scope,
+                    id: id.to_string(),
+                    base: base.to_string(),
+                    reason: reason.to_string(),
+                    permanent,
+                    trash,
+                };
+                match crate::store::forget(&ctx, req) {
+                    Ok(res) => match serde_json::to_value(res) {
+                        Ok(val) => Self::json_ok(val),
+                        Err(_) => {
+                            Self::json_err(&CuenibError::io("failed to serialize forget result"))
+                        }
+                    },
+                    Err(err) => Self::json_err(&err),
+                }
+            }
+            "memory_restore" => {
+                let scope = match args.get("scope").and_then(|v| v.as_str()) {
+                    Some("global") => Scope::Global,
+                    Some("project") => Scope::Project,
+                    _ => {
+                        return Self::json_err(&CuenibError::invalid_input(
+                            "scope must be 'global' or 'project'",
+                        ));
+                    }
+                };
+                let (Some(id), Some(base), Some(reason)) = (
+                    args.get("id").and_then(|v| v.as_str()),
+                    args.get("base").and_then(|v| v.as_str()),
+                    args.get("reason").and_then(|v| v.as_str()),
+                ) else {
+                    return Self::json_err(&CuenibError::invalid_input(
+                        "memory_restore requires scope, id, base, and reason",
+                    ));
+                };
+                let req = crate::contracts::Restore {
+                    scope,
+                    id: id.to_string(),
+                    base: base.to_string(),
+                    reason: reason.to_string(),
+                };
+                match crate::store::restore(&ctx, req) {
+                    Ok(entry) => match serde_json::to_value(entry) {
+                        Ok(val) => Self::json_ok(val),
+                        Err(_) => {
+                            Self::json_err(&CuenibError::io("failed to serialize restored entry"))
                         }
                     },
                     Err(err) => Self::json_err(&err),

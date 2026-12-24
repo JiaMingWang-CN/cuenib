@@ -532,6 +532,14 @@ pub fn read_inner(
     }
     let path = target_dir.join(format!("{}.md", item.id));
     if !path.exists() {
+        if item.scope == Scope::Project {
+            let session = load_session_state(&root, &ctx.session);
+            if session.project.is_some() && session.project != ctx.project {
+                return Err(CuenibError::scope_denied(
+                    "workspace switched; reference to previous project memory is denied",
+                ));
+            }
+        }
         return Err(CuenibError::not_found("memory entry not found"));
     }
     verify_contained_file(&target_dir, &path)?;

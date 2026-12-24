@@ -3,11 +3,16 @@ use crate::catalog::{
     has_dangerous_control_markers, is_valid_memory_id, parse_memory_bytes, read_state_key,
     save_meta_cache, scope_dir, summary_hash,
 };
-use crate::contracts::{Context, CuenibError, Result, Write, WriteResult};
-use crate::host::{ensure_root_initialized, load_session_state, save_session_state, sha256_hex};
+use crate::contracts::{
+    Context, CuenibError, Entry, Forget, Removal, Restore, Result, Write, WriteResult,
+};
+use crate::host::{
+    ensure_root_initialized, load_session_state, now_epoch_secs, random_hex, save_session_state,
+    sha256_hex,
+};
 use crate::windows::{
-    ScopeLock, exclusive_create_via_move, guarded_update_with_journal, open_guarded_rw,
-    recover_orphaned_tx,
+    ScopeLock, exclusive_create_via_move, guarded_update_with_journal, open_guarded_delete,
+    open_guarded_rw, recover_orphaned_tx,
 };
 use std::fs;
 use std::path::Path;
@@ -239,5 +244,256 @@ where
         previous_revision: Some(base.to_string()),
         revision: new_rev,
         status: "updated".to_string(),
+    })
+}
+
+fn parse_original_id_from_trash_id(trash_id: &str) -> &str {
+    trash_id
+        .rsplit_once("__")
+        .map(|(orig, _)| orig)
+        .unwrap_or(trash_id)
+}
+
+fn remove_meta_entry(dir: &Path, id: &str) {
+    let meta_path = dir.join(".meta.json");
+    if let Ok(bytes) = fs::read(&meta_path)
+        && let Ok(mut cache) = serde_json::from_slice::<MetaCache>(&bytes)
+    {
+        cache.entries.remove(id);
+        save_meta_cache(dir, &cache);
+    }
+}
+
+pub fn forget(ctx: &Context, input: Forget) -> Result<Removal> {
+    if !is_valid_memory_id(&input.id) {
+        return Err(CuenibError::invalid_input("invalid memory id"));
+    }
+    if input.reason.trim().is_empty() {
+        return Err(CuenibError::invalid_input(
+            "forget reason must be non-empty",
+        ));
+    }
+    if input.base.trim().is_empty() {
+        return Err(CuenibError::precondition_required(
+            "forgetting a memory requires reading it first and supplying base revision",
+        ));
+    }
+
+    let root = ensure_root_initialized()?;
+    let dir = scope_dir(&root, ctx.project.as_deref(), input.scope)?;
+    let _lock = ScopeLock::acquire(&dir)?;
+    let _ = recover_orphaned_tx(&dir);
+
+    let mut session = load_session_state(&root, &ctx.session);
+    let read_key = read_state_key(ctx.project.as_deref(), input.scope, &input.id, input.trash);
+    match session.last_read.get(&read_key) {
+        None => {
+            return Err(CuenibError::precondition_required(
+                "must call memory_read on this entry in the current session before forgetting",
+            ));
+        }
+        Some(rev) if rev != &input.base => {
+            return Err(CuenibError::conflict(
+                "base revision does not match the last version read in this session",
+            ));
+        }
+        Some(_) => {}
+    }
+
+    let target_dir = if input.trash {
+        dir.join(".trash")
+    } else {
+        dir.clone()
+    };
+    let target = target_dir.join(format!("{}.md", input.id));
+    if !target.exists() {
+        return Err(CuenibError::not_found("memory entry not found"));
+    }
+
+    let guarded = open_guarded_delete(&target_dir, &target)?;
+    let original_bytes = guarded.read_all()?;
+    let disk_rev = sha256_hex(&original_bytes);
+    if disk_rev != input.base {
+        return Err(CuenibError::conflict(
+            "memory entry changed on disk since last read; re-read before forgetting",
+        ));
+    }
+
+    if input.permanent {
+        guarded.mark_delete()?;
+        drop(guarded);
+        if !input.trash {
+            remove_meta_entry(&dir, &input.id);
+        }
+        session.last_read.remove(&read_key);
+        save_session_state(&root, &ctx.session, &session);
+        return Ok(Removal {
+            scope: input.scope,
+            id: input.id,
+            revision: disk_rev,
+            permanent: true,
+            trash_id: None,
+            status: "purged".to_string(),
+        });
+    }
+
+    if input.trash {
+        return Err(CuenibError::invalid_input(
+            "entry is already in trash; pass permanent=true only for explicit permanent purge",
+        ));
+    }
+
+    let trash_dir = dir.join(".trash");
+    fs::create_dir_all(&trash_dir)
+        .map_err(|_| CuenibError::io("failed to create scope trash directory"))?;
+    let nonce = random_hex(4)?;
+    let ts = now_epoch_secs();
+    let trash_id = format!("{}__{ts}-{nonce}", input.id);
+    let trash_path = trash_dir.join(format!("{trash_id}.md"));
+
+    // Write verified copy to trash first, then delete the active file on the held handle.
+    exclusive_create_via_move(&trash_dir, &trash_path, &original_bytes)?;
+    guarded.mark_delete()?;
+    drop(guarded);
+
+    // Best-effort trash metadata (originalId/reason remain derivable from filename).
+    let meta_path = trash_dir.join(".trash-meta.json");
+    let mut meta: serde_json::Map<String, serde_json::Value> = fs::read(&meta_path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    meta.insert(
+        trash_id.clone(),
+        serde_json::json!({
+            "originalId": input.id,
+            "reason": input.reason.trim(),
+            "revision": disk_rev,
+            "deletedAtEpochSecs": ts,
+        }),
+    );
+    if let Ok(bytes) = serde_json::to_vec_pretty(&meta) {
+        let _ = fs::write(&meta_path, bytes);
+    }
+
+    remove_meta_entry(&dir, &input.id);
+    session.last_read.remove(&read_key);
+    save_session_state(&root, &ctx.session, &session);
+
+    Ok(Removal {
+        scope: input.scope,
+        id: input.id,
+        revision: disk_rev,
+        permanent: false,
+        trash_id: Some(trash_id),
+        status: "trashed".to_string(),
+    })
+}
+
+pub fn restore(ctx: &Context, input: Restore) -> Result<Entry> {
+    if !is_valid_memory_id(&input.id) {
+        return Err(CuenibError::invalid_input("invalid trash id"));
+    }
+    if input.reason.trim().is_empty() {
+        return Err(CuenibError::invalid_input(
+            "restore reason must be non-empty",
+        ));
+    }
+    if input.base.trim().is_empty() {
+        return Err(CuenibError::precondition_required(
+            "restoring a memory requires reading the trash entry first and supplying base revision",
+        ));
+    }
+
+    let root = ensure_root_initialized()?;
+    let dir = scope_dir(&root, ctx.project.as_deref(), input.scope)?;
+    let _lock = ScopeLock::acquire(&dir)?;
+    let _ = recover_orphaned_tx(&dir);
+
+    let mut session = load_session_state(&root, &ctx.session);
+    let trash_read_key = read_state_key(ctx.project.as_deref(), input.scope, &input.id, true);
+    match session.last_read.get(&trash_read_key) {
+        None => {
+            return Err(CuenibError::precondition_required(
+                "must call memory_read(trash=true) on this specific trash entry before restoring",
+            ));
+        }
+        Some(rev) if rev != &input.base => {
+            return Err(CuenibError::conflict(
+                "base revision does not match the last version read for this trash entry",
+            ));
+        }
+        Some(_) => {}
+    }
+
+    let trash_dir = dir.join(".trash");
+    let trash_path = trash_dir.join(format!("{}.md", input.id));
+    if !trash_path.exists() {
+        return Err(CuenibError::not_found("trash entry not found"));
+    }
+
+    let guarded = open_guarded_delete(&trash_dir, &trash_path)?;
+    let bytes = guarded.read_all()?;
+    let disk_rev = sha256_hex(&bytes);
+    if disk_rev != input.base {
+        return Err(CuenibError::conflict(
+            "trash entry changed on disk since last read; re-read before restoring",
+        ));
+    }
+
+    let (name, description, body) = parse_memory_bytes(&bytes)?;
+    let original_id = parse_original_id_from_trash_id(&input.id).to_string();
+    if !is_valid_memory_id(&original_id) {
+        return Err(CuenibError::invalid_input(
+            "derived original memory id is invalid",
+        ));
+    }
+
+    let active_target = dir.join(format!("{original_id}.md"));
+    // Check case-insensitive existence before moving back
+    let orig_lower = original_id.to_ascii_lowercase();
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file()
+                && let Some(stem) = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .and_then(|n| n.strip_suffix(".md"))
+                && stem.to_ascii_lowercase() == orig_lower
+            {
+                return Err(CuenibError::exists(format!(
+                    "an active memory with id '{stem}' already exists; trash entry preserved"
+                )));
+            }
+        }
+    }
+
+    exclusive_create_via_move(&dir, &active_target, &bytes)?;
+    let restored_bytes = fs::read(&active_target).map_err(|_| {
+        CuenibError::verify_failed("failed to verify restored memory file; trash entry preserved")
+    })?;
+    if sha256_hex(&restored_bytes) != disk_rev {
+        return Err(CuenibError::verify_failed(
+            "restored file verification mismatch; trash entry preserved",
+        ));
+    }
+    guarded.mark_delete()?;
+    drop(guarded);
+
+    update_meta_entry(&dir, &original_id, &disk_rev, &name, &description, &body);
+    session.last_read.remove(&trash_read_key);
+    let active_key = read_state_key(ctx.project.as_deref(), input.scope, &original_id, false);
+    session.last_read.insert(active_key, disk_rev.clone());
+    save_session_state(&root, &ctx.session, &session);
+
+    Ok(Entry {
+        scope: input.scope,
+        id: original_id,
+        revision: disk_rev,
+        name,
+        description,
+        summary_stale: false,
+        needs_read: false,
+        trash_id: None,
     })
 }
