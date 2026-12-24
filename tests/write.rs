@@ -1,0 +1,418 @@
+mod common;
+
+use common::Fixture;
+use cuenib::contracts::{Context, MemoryRef, Note, Scope, Write};
+use cuenib::host::sha256_hex;
+use cuenib::store::write_with_post_close_hook;
+use cuenib::windows::{open_guarded_rw, recover_orphaned_tx};
+use serde_json::json;
+use std::fs::{self, OpenOptions};
+use std::path::Path;
+
+fn make_write_note(name: &str, desc: &str, body: &str) -> Note {
+    Note {
+        name: name.to_string(),
+        description: desc.to_string(),
+        body: body.to_string(),
+    }
+}
+
+#[test]
+fn create_dedup_name_conflict_case_alias_and_sensitive_rejection() {
+    let mut fx = Fixture::new("write-create");
+    let ws = fx.workspace_dir.clone();
+
+    // Create new entry
+    let c1 = fx.call_bound(
+        "sess-w",
+        std::slice::from_ref(&ws),
+        "memory_write",
+        json!({
+            "scope": "global",
+            "id": "pkg-mgr",
+            "expectAbsent": true,
+            "note": {
+                "name": "包管理器",
+                "description": "默认使用 pnpm",
+                "body": "安装依赖请使用 pnpm install。"
+            }
+        }),
+    );
+    assert_ne!(c1["isError"], json!(true), "{c1}");
+    assert_eq!(c1["status"], "created");
+    assert!(c1["previousRevision"].is_null());
+    let rev1 = c1["revision"].as_str().unwrap().to_string();
+    let disk_path = fx.root_dir().join("global").join("pkg-mgr.md");
+    assert_eq!(sha256_hex(&fs::read(&disk_path).unwrap()), rev1);
+
+    // Case-insensitive alias conflict on create
+    let alias = fx.call_bound(
+        "sess-w",
+        std::slice::from_ref(&ws),
+        "memory_write",
+        json!({
+            "scope": "global",
+            "id": "Pkg-Mgr",
+            "expectAbsent": true,
+            "note": {
+                "name": "包管理器 别名",
+                "description": "测试大小写冲突",
+                "body": "不同内容。"
+            }
+        }),
+    );
+    assert_eq!(alias["isError"], json!(true));
+    assert_eq!(alias["code"], "EXISTS");
+
+    // Exact same content returns unchanged (no duplicate write)
+    let dup = fx.call_bound(
+        "sess-w",
+        std::slice::from_ref(&ws),
+        "memory_write",
+        json!({
+            "scope": "global",
+            "id": "pkg-mgr-copy",
+            "expectAbsent": true,
+            "note": {
+                "name": "包管理器",
+                "description": "默认使用 pnpm",
+                "body": "安装依赖请使用 pnpm install。"
+            }
+        }),
+    );
+    assert_ne!(dup["isError"], json!(true), "{dup}");
+    assert_eq!(dup["status"], "unchanged");
+    assert_eq!(dup["id"], "pkg-mgr");
+    assert!(dup["previousRevision"].is_null());
+    assert!(
+        !fx.root_dir()
+            .join("global")
+            .join("pkg-mgr-copy.md")
+            .exists()
+    );
+
+    // Normalized same name with different content returns NAME_CONFLICT
+    let name_conf = fx.call_bound(
+        "sess-w",
+        std::slice::from_ref(&ws),
+        "memory_write",
+        json!({
+            "scope": "global",
+            "id": "pkg-mgr-alt",
+            "expectAbsent": true,
+            "note": {
+                "name": " 包管理器 ",
+                "description": "不同摘要",
+                "body": "完全不同的内容。"
+            }
+        }),
+    );
+    assert_eq!(name_conf["isError"], json!(true));
+    assert_eq!(name_conf["code"], "NAME_CONFLICT");
+
+    // Sensitive content rejected and not written
+    let secret = fx.call_bound(
+        "sess-w",
+        std::slice::from_ref(&ws),
+        "memory_write",
+        json!({
+            "scope": "global",
+            "id": "my-secret",
+            "expectAbsent": true,
+            "note": {
+                "name": "秘密",
+                "description": "私钥",
+                "body": "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----"
+            }
+        }),
+    );
+    assert_eq!(secret["isError"], json!(true));
+    assert_eq!(secret["code"], "SENSITIVE_CONTENT");
+    assert!(!fx.root_dir().join("global").join("my-secret.md").exists());
+}
+
+#[test]
+fn update_requires_read_merges_manual_edit_and_rejects_stale_base() {
+    let mut fx = Fixture::new("write-update");
+    let ws = fx.workspace_dir.clone();
+
+    // Initialize root first, then seed entry on disk
+    let _ = fx.call_bound(
+        "sess-u",
+        std::slice::from_ref(&ws),
+        "memory_list",
+        json!({}),
+    );
+    let global_dir = fx.root_dir().join("global");
+    fs::create_dir_all(&global_dir).unwrap();
+    let note_path = global_dir.join("pkg-mgr.md");
+    fs::write(
+        &note_path,
+        "---\nname: \"包管理器\"\ndescription: \"使用 pnpm\"\n---\n\n使用 pnpm install。\n",
+    )
+    .unwrap();
+    let seed_rev = sha256_hex(&fs::read(&note_path).unwrap());
+
+    // Listing does NOT count as reading body -> PRECONDITION_REQUIRED
+    let _ = fx.call_bound(
+        "sess-u",
+        std::slice::from_ref(&ws),
+        "memory_list",
+        json!({}),
+    );
+    let no_read = fx.call_bound(
+        "sess-u",
+        std::slice::from_ref(&ws),
+        "memory_write",
+        json!({
+            "scope": "global",
+            "id": "pkg-mgr",
+            "base": seed_rev,
+            "note": {
+                "name": "包管理器",
+                "description": "使用 pnpm",
+                "body": "未读覆盖测试。"
+            }
+        }),
+    );
+    assert_eq!(no_read["isError"], json!(true));
+    assert_eq!(no_read["code"], "PRECONDITION_REQUIRED");
+
+    // Read body to establish baseline
+    let read1 = fx.call_bound(
+        "sess-u",
+        std::slice::from_ref(&ws),
+        "memory_read",
+        json!({ "scope": "global", "id": "pkg-mgr" }),
+    );
+    let rev1 = read1["revision"].as_str().unwrap().to_string();
+
+    // Corrupt .meta.json must not bypass read/version checks
+    fs::write(global_dir.join(".meta.json"), "{broken").unwrap();
+
+    // Manual user edit adds `pnpm dlx`
+    fs::write(
+        &note_path,
+        "---\nname: \"包管理器\"\ndescription: \"使用 pnpm\"\n---\n\n使用 pnpm install 与 pnpm dlx。\n",
+    )
+    .unwrap();
+
+    // Attempt to update using stale rev1 -> CONFLICT, user edit preserved
+    let stale = fx.call_bound(
+        "sess-u",
+        std::slice::from_ref(&ws),
+        "memory_write",
+        json!({
+            "scope": "global",
+            "id": "pkg-mgr",
+            "base": rev1,
+            "note": {
+                "name": "包管理器",
+                "description": "使用 pnpm",
+                "body": "旧版本覆盖。"
+            }
+        }),
+    );
+    assert_eq!(stale["isError"], json!(true));
+    assert_eq!(stale["code"], "CONFLICT");
+    assert!(fs::read_to_string(&note_path).unwrap().contains("pnpm dlx"));
+
+    // Re-read latest and merge `pnpm exec`
+    let read2 = fx.call_bound(
+        "sess-u",
+        std::slice::from_ref(&ws),
+        "memory_read",
+        json!({ "scope": "global", "id": "pkg-mgr" }),
+    );
+    let base = read2["revision"].as_str().unwrap().to_string();
+    let merged = fx.call_bound(
+        "sess-u",
+        std::slice::from_ref(&ws),
+        "memory_write",
+        json!({
+            "scope": "global",
+            "id": "pkg-mgr",
+            "base": base,
+            "note": {
+                "name": "包管理器",
+                "description": "使用 pnpm install / dlx / exec",
+                "body": "使用 pnpm install、pnpm dlx 和 pnpm exec。"
+            }
+        }),
+    );
+    assert_ne!(merged["isError"], json!(true), "{merged}");
+    assert_eq!(merged["previousRevision"], json!(base));
+    let new_rev = merged["revision"].as_str().unwrap().to_string();
+    let raw_after = fs::read(&note_path).unwrap();
+    assert_eq!(sha256_hex(&raw_after), new_rev);
+
+    let read3 = fx.call_bound(
+        "sess-u",
+        std::slice::from_ref(&ws),
+        "memory_read",
+        json!({ "scope": "global", "id": "pkg-mgr" }),
+    );
+    let body = read3["body"].as_str().unwrap();
+    assert!(body.contains("pnpm dlx") && body.contains("pnpm exec"));
+
+    // Competing stale update using previous `base` fails with CONFLICT
+    let compete = fx.call_bound(
+        "sess-u",
+        std::slice::from_ref(&ws),
+        "memory_write",
+        json!({
+            "scope": "global",
+            "id": "pkg-mgr",
+            "base": base,
+            "note": {
+                "name": "包管理器",
+                "description": "竞争更新",
+                "body": "不应覆盖。"
+            }
+        }),
+    );
+    assert_eq!(compete["isError"], json!(true));
+    assert_eq!(compete["code"], "CONFLICT");
+}
+
+#[test]
+fn windows_guarded_handle_blocks_concurrent_write_and_rename() {
+    let fx = Fixture::new("win-guard");
+    let dir = fx.base_dir.join("scope-guard");
+    fs::create_dir_all(&dir).unwrap();
+    let target = dir.join("note.md");
+    fs::write(&target, b"original").unwrap();
+
+    // Acquire FILE_SHARE_READ guarded handle
+    let guarded = open_guarded_rw(&dir, &target).expect("open guarded rw");
+
+    // External direct write must fail while handle is held
+    let ext_write = OpenOptions::new().write(true).open(&target);
+    assert!(
+        ext_write.is_err(),
+        "external write should be blocked by FILE_SHARE_READ"
+    );
+
+    // External temp-file rename replacement must fail while handle is held
+    let temp = dir.join("external.tmp");
+    fs::write(&temp, b"external-new").unwrap();
+    let ext_rename = fs::rename(&temp, &target);
+    assert!(
+        ext_rename.is_err(),
+        "external rename replace should be blocked by FILE_SHARE_READ"
+    );
+
+    drop(guarded);
+    assert_eq!(fs::read(&target).unwrap(), b"original");
+}
+
+#[test]
+fn hardlink_rejected_and_post_close_tamper_returns_verify_failed_without_rollback() {
+    let mut fx = Fixture::new("win-hardlink-verify");
+    let ws = fx.workspace_dir.clone();
+    let _ = fx.call_bound(
+        "sess-v",
+        std::slice::from_ref(&ws),
+        "memory_list",
+        json!({}),
+    );
+
+    let global_dir = fx.root_dir().join("global");
+    let orig = global_dir.join("hl-note.md");
+    fs::write(
+        &orig,
+        "---\nname: \"硬链接\"\ndescription: \"测试\"\n---\n\n原始内容。\n",
+    )
+    .unwrap();
+    let read_hl = fx.call_bound(
+        "sess-v",
+        std::slice::from_ref(&ws),
+        "memory_read",
+        json!({ "scope": "global", "id": "hl-note" }),
+    );
+    let hl_rev = read_hl["revision"].as_str().unwrap().to_string();
+
+    // Create hard link -> nNumberOfLinks == 2 -> UNSAFE_REPLACE
+    let link_path = fx.base_dir.join("hl-alias.md");
+    fs::hard_link(&orig, &link_path).unwrap();
+    let unsafe_res = fx.call_bound(
+        "sess-v",
+        std::slice::from_ref(&ws),
+        "memory_write",
+        json!({
+            "scope": "global",
+            "id": "hl-note",
+            "base": hl_rev,
+            "note": {
+                "name": "硬链接",
+                "description": "测试",
+                "body": "不应写入硬链接。"
+            }
+        }),
+    );
+    assert_eq!(unsafe_res["isError"], json!(true));
+    assert_eq!(unsafe_res["code"], "UNSAFE_REPLACE");
+    fs::remove_file(&link_path).unwrap();
+
+    // Post-close external modification -> VERIFY_FAILED, no rollback overwriting user content
+    // Set isolated home env in-process temporarily for direct store helper test
+    let old_user = std::env::var_os("USERPROFILE");
+    let old_home = std::env::var_os("HOME");
+    unsafe {
+        std::env::set_var("USERPROFILE", &fx.home_dir);
+        std::env::set_var("HOME", &fx.home_dir);
+    }
+
+    let ctx = Context {
+        session: "sess-direct-verify".to_string(),
+        project: None,
+    };
+    let rec = cuenib::catalog::read(
+        &ctx,
+        &MemoryRef {
+            scope: Scope::Global,
+            id: "hl-note".to_string(),
+        },
+    )
+    .unwrap();
+    let req = Write {
+        scope: Scope::Global,
+        id: "hl-note".to_string(),
+        expect_absent: false,
+        base: Some(rec.entry.revision),
+        note: make_write_note("硬链接", "测试", "agent 新内容"),
+    };
+    let verify_err = write_with_post_close_hook(&ctx, req, |p: &Path| {
+        fs::write(p, b"user-external-edit-after-close").unwrap();
+    })
+    .unwrap_err();
+    assert_eq!(verify_err.code, "VERIFY_FAILED");
+    assert_eq!(
+        fs::read(&orig).unwrap(),
+        b"user-external-edit-after-close",
+        "must NOT roll back and overwrite external edit"
+    );
+
+    // Recover orphaned tx backup when target file is missing
+    let orphan_target = global_dir.join("recovered.md");
+    let bak = global_dir.join("recovered.md.tx-deadbeef.bak");
+    fs::write(
+        &bak,
+        "---\nname: \"恢复\"\ndescription: \"备份\"\n---\n\n备份正文。\n",
+    )
+    .unwrap();
+    recover_orphaned_tx(&global_dir).unwrap();
+    assert!(orphan_target.is_file(), "backup should be restored");
+    assert!(!bak.exists());
+
+    unsafe {
+        match old_user {
+            Some(v) => std::env::set_var("USERPROFILE", v),
+            None => std::env::remove_var("USERPROFILE"),
+        }
+        match old_home {
+            Some(v) => std::env::set_var("HOME", v),
+            None => std::env::remove_var("HOME"),
+        }
+    }
+}

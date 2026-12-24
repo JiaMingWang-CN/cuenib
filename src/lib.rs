@@ -6,3 +6,5 @@ pub mod index;
 pub mod mcp;
 pub mod scope;
 pub mod session;
+pub mod store;
+pub mod windows;

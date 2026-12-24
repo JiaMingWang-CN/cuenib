@@ -63,6 +63,45 @@ impl CuenibServer {
         }))
         .expect("valid memory_read schema");
 
+        let memory_write_schema = serde_json::from_value::<Map<String, Value>>(json!({
+            "type": "object",
+            "required": ["scope", "id", "note"],
+            "properties": {
+                "scope": {
+                    "type": "string",
+                    "enum": ["global", "project"]
+                },
+                "id": {
+                    "type": "string",
+                    "description": "Target memory ID (filename stem without .md)."
+                },
+                "expectAbsent": {
+                    "type": "boolean",
+                    "description": "Set true when creating a new memory entry."
+                },
+                "base": {
+                    "type": "string",
+                    "description": "Revision returned by memory_read in this session when updating."
+                },
+                "note": {
+                    "type": "object",
+                    "required": ["name", "description", "body"],
+                    "properties": {
+                        "name": { "type": "string" },
+                        "description": { "type": "string" },
+                        "body": { "type": "string" }
+                    },
+                    "additionalProperties": false
+                },
+                "_cuenibBinding": {
+                    "type": "string",
+                    "description": "Internal field injected by the Cuenib PreToolUse hook. Do not set manually."
+                }
+            },
+            "additionalProperties": false
+        }))
+        .expect("valid memory_write schema");
+
         vec![
             Tool::new(
                 Cow::Borrowed("memory_list"),
@@ -77,6 +116,13 @@ impl CuenibServer {
                     "Read a specific memory entry's full Markdown body and current revision fingerprint.",
                 ),
                 Arc::new(memory_read_schema),
+            ),
+            Tool::new(
+                Cow::Borrowed("memory_write"),
+                Cow::Borrowed(
+                    "Create a new memory (expectAbsent=true) or update an existing one using the revision from memory_read (base).",
+                ),
+                Arc::new(memory_write_schema),
             ),
         ]
     }
@@ -152,6 +198,55 @@ impl CuenibServer {
                         Ok(val) => Self::json_ok(val),
                         Err(_) => {
                             Self::json_err(&CuenibError::io("failed to serialize memory record"))
+                        }
+                    },
+                    Err(err) => Self::json_err(&err),
+                }
+            }
+            "memory_write" => {
+                let scope = match args.get("scope").and_then(|v| v.as_str()) {
+                    Some("global") => Scope::Global,
+                    Some("project") => Scope::Project,
+                    _ => {
+                        return Self::json_err(&CuenibError::invalid_input(
+                            "scope must be 'global' or 'project'",
+                        ));
+                    }
+                };
+                let Some(id) = args.get("id").and_then(|v| v.as_str()) else {
+                    return Self::json_err(&CuenibError::invalid_input("missing memory id"));
+                };
+                let expect_absent = args
+                    .get("expectAbsent")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let base = args
+                    .get("base")
+                    .and_then(|v| v.as_str())
+                    .map(ToOwned::to_owned);
+                let Some(note_val) = args.get("note") else {
+                    return Self::json_err(&CuenibError::invalid_input("missing note object"));
+                };
+                let note: crate::contracts::Note = match serde_json::from_value(note_val.clone()) {
+                    Ok(n) => n,
+                    Err(_) => {
+                        return Self::json_err(&CuenibError::invalid_input(
+                            "note must contain non-empty name, description, and body",
+                        ));
+                    }
+                };
+                let req = crate::contracts::Write {
+                    scope,
+                    id: id.to_string(),
+                    expect_absent,
+                    base,
+                    note,
+                };
+                match crate::store::write(&ctx, req) {
+                    Ok(res) => match serde_json::to_value(res) {
+                        Ok(val) => Self::json_ok(val),
+                        Err(_) => {
+                            Self::json_err(&CuenibError::io("failed to serialize write result"))
                         }
                     },
                     Err(err) => Self::json_err(&err),

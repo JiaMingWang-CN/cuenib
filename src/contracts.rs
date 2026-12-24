@@ -169,3 +169,25 @@ pub struct RootMarker {
     pub format: String,
     pub version: u32,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Write {
+    pub scope: Scope,
+    pub id: String,
+    #[serde(default)]
+    pub expect_absent: bool,
+    #[serde(default)]
+    pub base: Option<String>,
+    pub note: Note,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WriteResult {
+    pub scope: Scope,
+    pub id: String,
+    pub previous_revision: Option<String>,
+    pub revision: String,
+    pub status: String,
+}
