@@ -115,7 +115,7 @@ try {
       throw "Hook smoke test did not emit overwrite._cuenibBinding: $hookOut"
     }
 
-    # 2. MCP smoke test from plugin root
+    # 2. MCP smoke test from plugin root (verify all 5 tools)
     $psiMcp = [System.Diagnostics.ProcessStartInfo]::new()
     $psiMcp.FileName = $stagedExe
     $psiMcp.Arguments = "mcp"
@@ -151,8 +151,10 @@ try {
       $toolsLine = $procMcp.StandardOutput.ReadLine()
       $toolsResp = $toolsLine | ConvertFrom-Json
       $toolNames = @($toolsResp.result.tools | ForEach-Object { $_.name })
-      if ($toolNames -notcontains "memory_list") {
-        throw "MCP tools/list missing memory_list: $toolsLine"
+      foreach ($reqTool in @("memory_list", "memory_read", "memory_write", "memory_forget", "memory_restore")) {
+        if ($toolNames -notcontains $reqTool) {
+          throw "MCP tools/list missing required tool '$reqTool': $toolsLine"
+        }
       }
 
       $callObj = @{
@@ -182,7 +184,7 @@ try {
       }
     }
 
-    Write-Host "PASS: Staged dual-entry smoke test (Chinese + space path) succeeded."
+    Write-Host "PASS: Staged dual-entry smoke test (Chinese + space path, 5 tools) succeeded."
   } finally {
     $env:USERPROFILE = $envOldUser
     $env:HOME = $envOldHome
@@ -200,6 +202,55 @@ try {
     Write-Host "PASS: agy plugin validate --strict passed on staged plugin."
   } else {
     Write-Host "SKIP: agy CLI not found on PATH; host manifest validation pending on a machine with AGY."
+  }
+
+  # 4. PE import DLL inspection (via python if available)
+  $python = Get-Command python -ErrorAction SilentlyContinue
+  if ($null -ne $python -and -not $SkipCopy) {
+    $dlls = & $python.Source -c @"
+import struct, sys
+p = sys.argv[1]
+data = open(p, 'rb').read()
+pe = struct.unpack_from('<I', data, 0x3c)[0]
+num_sec = struct.unpack_from('<H', data, pe+6)[0]
+opt_size = struct.unpack_from('<H', data, pe+20)[0]
+opt = pe + 24
+imp_rva, imp_size = struct.unpack_from('<II', data, opt+120)
+secs = []
+for i in range(num_sec):
+    s = opt + opt_size + i*40
+    va, vsize, ptr, psize = struct.unpack_from('<IIII', data, s+12)
+    secs.append((va, max(vsize, psize), ptr))
+def rva2off(r):
+    for va, sz, ptr in secs:
+        if va <= r < va + sz:
+            return ptr + (r - va)
+    return None
+off = rva2off(imp_rva)
+names = []
+while off is not None:
+    name_rva = struct.unpack_from('<I', data, off+12)[0]
+    if name_rva == 0: break
+    no = rva2off(name_rva)
+    end = data.find(b'\x00', no)
+    names.append(data[no:end].decode('ascii', 'ignore'))
+    off += 20
+print(', '.join(names))
+"@ $stagedExe
+    Write-Host "PE Imports: $dlls"
+  }
+
+  # 5. Candidate local archive + SHA-256 (do not publish)
+  if (-not $SkipCopy) {
+    $distParent = Split-Path -Parent $distDir
+    $zipPath = Join-Path $distParent "cuenib-windows-x64.zip"
+    $shaPath = "$zipPath.sha256"
+    if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
+    Compress-Archive -Path (Join-Path $distDir "*") -DestinationPath $zipPath -Force
+    $hash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    Set-Content -LiteralPath $shaPath -Value "$hash  cuenib-windows-x64.zip" -Encoding ascii
+    Write-Host "ARCHIVE: $zipPath"
+    Write-Host "SHA-256: $hash"
   }
 } finally {
   if (Test-Path -LiteralPath $tempBase) {

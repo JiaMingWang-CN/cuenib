@@ -7,22 +7,46 @@
 
 [简体中文](README.md)
 
-Cuenib is a local memory plugin for Antigravity Desktop and CLI on Windows. It is still in design and feasibility testing. There is no installable release yet. Probe results do not establish support in the finished plugin.
+Cuenib is a local long-term memory plugin for Antigravity Desktop and CLI on Windows. The `v0.1.0` local candidate build is implemented and verified by 19 multi-process integration tests, hook latency benchmarks, and `agy plugin validate --strict` on AGY CLI 1.6.4. **It has not been published, and live interactive Desktop/CLI cross-client acceptance is still pending authorization.** See [docs/acceptance.md](docs/acceptance.md).
 
-The goal is to carry personal preferences, project conventions and verified lessons into new sessions so users can avoid repeating corrections. Each memory has a name, a summary and a Markdown body. The agent sees a directory first and reads details on demand.
+The goal is to carry personal preferences, project conventions and verified lessons into new sessions so users can avoid repeating corrections. Each memory has a name, a summary and a Markdown body. The agent sees a bounded directory first (16 KiB paginated) and reads full bodies on demand.
 
-## Planned commands and storage
+## Entry points, tools, and storage
 
-The host will run `cuenib hook` for hooks and `cuenib mcp` for the MCP server. Both entry points use the bundled `cuenib.exe`. These commands are not available yet.
+- The host runs `cuenib hook` for `PreInvocation` and `PreToolUse`, and `cuenib mcp` for the MCP server. Both share the bundled `cuenib.exe` (no Node or Rust runtime required; target Windows systems need standard `VCRUNTIME140.dll`).
+- Exposed MCP tools: `memory_list`, `memory_read`, `memory_write`, `memory_forget`, and `memory_restore`.
+- Desktop and CLI share `~/.gemini/cuenib/`:
+  - `global/`: personal preferences
+  - `projects/<project-id>/`: project memories isolated by local Git common directory (or canonical non-git root)
+  - Each scope has its own `.trash/` directory.
+  - Cuenib never migrates or cleans up legacy memory stores; unknown non-empty roots or unsupported format versions return `ROOT_CONFLICT` without overwriting anything.
 
-Desktop and CLI will share `~/.gemini/cuenib/`. Personal preferences belong in `global/` and project memories in `projects/<project-id>/`. Cuenib will leave existing memory stores untouched.
+## Building and verifying locally
+
+```powershell
+cargo fmt --all -- --check
+cargo check --locked --all-targets
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+cargo build --release --locked
+pwsh -File scripts/check-package.ps1
+```
+
+The packaging script produces `dist/plugin/`, `dist/cuenib-windows-x64.zip`, and its SHA-256 checksum, then runs dual-entry smoke tests in a temporary path containing spaces and Chinese characters (plus `agy plugin validate --strict` when `agy` is available). Upgrading or uninstalling the plugin directory leaves user memories under `~/.gemini/cuenib/` intact.
 
 ## Maintaining memories
 
 **Prefer asking the agent to create, edit, rename and organize memories.** Ask it to check that the name, summary and body agree. For example, “Update the package manager convention to use pnpm in both the summary and the installation command.”
 
-The design also allows direct Markdown edits. Check the name and summary when editing the body, and save before asking the agent to continue. The filename without `.md` identifies a memory within its scope. Renaming the file invalidates old references. Deleting a file directly bypasses the plugin’s trash.
+Direct Markdown edits are also supported. Check the name and summary when editing the body, and save before asking the agent to continue (the plugin flags `summaryStale` and requires re-reading and merging). The filename without `.md` identifies a memory within its scope. Renaming the file invalidates old references. Deleting a file directly bypasses the plugin’s trash.
 
-## License
+## Trash, recovery, and permission limits
 
-[MIT + NO CLAUDE (MITNC-1.0)](LICENSE). This is a source-available license outside the OSI definition of open source. Third-party materials retain their own licenses.
+- Regular forgetting (`memory_forget`, default `permanent=false`) moves the entry into the scope’s `.trash/` under a unique `trashId` (multiple deleted versions of the same ID coexist). Inspect them via `memory_list(trash=true)` / `memory_read(trash=true)` and pass the exact `trashId` to `memory_restore`.
+- **Tool-level permission limit**: Cuenib never emits `allow` or `force_ask` to override host policy. If the host grants permissions strictly by tool name (e.g., allowing `memory_forget` as a whole), it cannot prompt separately for `permanent=false` vs `permanent=true`. Plugin rules instruct the agent to pass `permanent=true` only when the user explicitly requests permanently deleting a specific entry.
+- The one-time `PreToolUse` → MCP binding guards against cross-session confusion, replay, and hook failures; it does not isolate against malicious processes running under the same Windows account.
+
+## Contributing and license
+
+- [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Code of Conduct](CODE_OF_CONDUCT.md) · [Changelog](CHANGELOG.md)
+- License: [MIT + NO CLAUDE (MITNC-1.0)](LICENSE). This is a **source-available** license outside the OSI definition of open source. Third-party materials retain their own licenses.

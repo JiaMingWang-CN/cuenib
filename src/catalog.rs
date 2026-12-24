@@ -527,11 +527,8 @@ pub fn read_inner(
     } else {
         dir.clone()
     };
-    if !target_dir.exists() {
-        return Err(CuenibError::not_found("memory entry not found"));
-    }
     let path = target_dir.join(format!("{}.md", item.id));
-    if !path.exists() {
+    if !target_dir.exists() || !path.exists() {
         if item.scope == Scope::Project {
             let session = load_session_state(&root, &ctx.session);
             if session.project.is_some() && session.project != ctx.project {
