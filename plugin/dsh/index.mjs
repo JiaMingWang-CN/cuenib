@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { homedir } from 'node:os';
+import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   disposeActiveProcesses,
@@ -25,7 +27,7 @@ const ENABLED_TOOLS = new Map([
   ],
   [
     'memory_write',
-    'Create a new memory (expectAbsent=true) or update an existing one using the revision from memory_read (base).',
+    'Save a reusable preference, project convention or verified correction after checking memory_list. For a new note set id=note.name and expectAbsent=true. For updates use the existing id and set base to the revision from memory_read.',
   ],
   [
     'memory_forget',
@@ -38,6 +40,122 @@ const ENABLED_TOOLS = new Map([
 ]);
 
 const FORBIDDEN_FIELDS = new Set(['_cuenibBinding', 'turbo', 'approved']);
+const MUTATION_TOOLS = new Set(['memory_write', 'memory_forget', 'memory_restore']);
+const FILE_WRITE_TOOLS = new Set([
+  'write',
+  'edit',
+  'apply_patch',
+  'write_file',
+  'edit_file',
+  'replace',
+]);
+
+function resolveDshHome() {
+  return process.env.USERPROFILE || process.env.HOME || homedir();
+}
+
+function expandHomePrefix(raw, home) {
+  const trimmed = String(raw ?? '').trim();
+  if (!trimmed) return '';
+  if (trimmed === '~') return home;
+  if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
+    return path.join(home, trimmed.slice(2));
+  }
+  const lower = trimmed.toLowerCase();
+  for (const prefix of ['$env:userprofile', '%userprofile%', '${home}', '$home']) {
+    if (lower === prefix) return home;
+    if (lower.startsWith(prefix)) {
+      const rest = trimmed.slice(prefix.length);
+      if (rest.startsWith('/') || rest.startsWith('\\')) {
+        return path.join(home, rest.slice(1));
+      }
+    }
+  }
+  return trimmed;
+}
+
+function normalizePathForGuard(targetPath) {
+  let cur = path.resolve(targetPath);
+  const tail = [];
+  while (!existsSync(cur)) {
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    tail.push(path.basename(cur));
+    cur = parent;
+  }
+  let base = cur;
+  try {
+    base = realpathSync(cur);
+  } catch {
+    // Keep lexical path if realpath is unavailable.
+  }
+  for (let i = tail.length - 1; i >= 0; i -= 1) {
+    base = path.join(base, tail[i]);
+  }
+  return path.resolve(base).replace(/[\\/]+$/, '').toLowerCase();
+}
+
+function extractPatchTargets(patchText) {
+  const targets = [];
+  for (const line of String(patchText ?? '').split(/\r?\n/)) {
+    const t = line.trim();
+    for (const prefix of [
+      '*** Update File:',
+      '*** Add File:',
+      '*** Delete File:',
+      '*** Move to:',
+    ]) {
+      if (t.startsWith(prefix)) {
+        const rest = t.slice(prefix.length).trim();
+        if (rest) targets.push(rest);
+      }
+    }
+    if (t.startsWith('+++ ') || t.startsWith('--- ')) {
+      const first = t.slice(4).split('\t')[0].trim();
+      if (!first || first === '/dev/null') continue;
+      const cleaned = first.startsWith('a/') || first.startsWith('b/') ? first.slice(2) : first;
+      if (cleaned) targets.push(cleaned);
+    }
+  }
+  return targets;
+}
+
+function isDirectCuenibWrite(exec, tracker) {
+  const toolName = String(exec?.name ?? '').toLowerCase();
+  if (!FILE_WRITE_TOOLS.has(toolName)) return false;
+  const args = exec?.arguments;
+  if (!args || typeof args !== 'object') return false;
+  const targets = [];
+  if (toolName === 'apply_patch') {
+    for (const key of ['input', 'patch']) {
+      if (typeof args[key] === 'string') targets.push(...extractPatchTargets(args[key]));
+    }
+  } else {
+    for (const key of ['file_path', 'path', 'Path', 'TargetFile', 'target_file']) {
+      if (typeof args[key] === 'string') targets.push(args[key]);
+    }
+  }
+  if (targets.length === 0) return false;
+
+  const home = resolveDshHome();
+  const rootNorm = normalizePathForGuard(path.join(home, '.dsh', 'cuenib'));
+  let baseDir = process.cwd();
+  if (exec?.agent) {
+    try {
+      const snap = tracker.snapshot(exec.agent);
+      if (snap?.cwd) baseDir = snap.cwd;
+    } catch {
+      // Fallback to process.cwd() when session scope is unavailable.
+    }
+  }
+  return targets.some((raw) => {
+    const expanded = expandHomePrefix(raw, home);
+    if (!expanded) return false;
+    const abs = path.isAbsolute(expanded) ? expanded : path.resolve(baseDir, expanded);
+    const norm = normalizePathForGuard(abs);
+    return norm === rootNorm || norm.startsWith(`${rootNorm}${path.sep}`);
+  });
+}
 
 function validateBusinessArgs(toolName, schema, args) {
   if (!args || typeof args !== 'object' || Array.isArray(args)) {
@@ -111,6 +229,13 @@ export async function apply(ctx) {
   };
 
   const preExecuteDispose = ctx.on('tools/pre-execute', async (exec, next) => {
+    if (isDirectCuenibWrite(exec, tracker)) {
+      return {
+        kind: 'deny',
+        reason:
+          '禁止直接修改 Cuenib 记忆库目录（~/.dsh/cuenib/）。请改用 Cuenib 工具（memory_list / memory_read / memory_write / memory_forget / memory_restore；若在 run_code 模式下请调用 await tools.memory_*）操作。',
+      };
+    }
     if (!ENABLED_TOOLS.has(exec?.name)) {
       return next();
     }
@@ -148,19 +273,24 @@ export async function apply(ctx) {
   });
   if (typeof preExecuteDispose === 'function') disposers.push(preExecuteDispose);
 
-  const resultDispose = ctx.on('tools/result', (exec) => {
+  const resultDispose = ctx.on('tools/result', (exec, result) => {
     if (typeof exec?.token === 'symbol') {
       clearToken(exec.token);
+    }
+    if (ENABLED_TOOLS.has(exec?.name) && result && !result.isError) {
+      noteToolActivity(exec?.agent?.session, MUTATION_TOOLS.has(exec.name));
     }
   });
   if (typeof resultDispose === 'function') disposers.push(resultDispose);
 
+  let noteToolActivity = () => {};
+  let listTool;
   for (const [toolName, description] of ENABLED_TOOLS.entries()) {
     const schema = schemas[toolName];
     if (!schema || typeof schema !== 'object') {
       continue;
     }
-    const disposeTool = ctx.tools.register({
+    const definition = {
       name: toolName,
       description,
       parameters: schema,
@@ -227,17 +357,22 @@ export async function apply(ctx) {
           );
         }
 
-        return exchange(
+        const result = await exchange(
           { v: 1, op: 'invoke', request: callRequest, ticket },
           exec.signal,
         );
+        noteToolActivity(exec?.agent?.session, MUTATION_TOOLS.has(toolName));
+        return result;
       },
-    });
+    };
+    if (toolName === 'memory_list') listTool = definition;
+    const disposeTool = ctx.tools.register(definition);
     if (typeof disposeTool === 'function') disposers.push(disposeTool);
   }
 
-  const deliveryDispose = registerDelivery(ctx, { tracker, exchange });
-  disposers.push(deliveryDispose);
+  const delivery = registerDelivery(ctx, { tracker, exchange, listTool });
+  noteToolActivity = delivery.noteToolActivity;
+  disposers.push(delivery.dispose);
 
   const cleanup = () => {
     for (const fn of disposers) {

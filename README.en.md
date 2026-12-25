@@ -7,7 +7,7 @@
 
 [简体中文](README.md)
 
-Cuenib is a local long-term memory plugin for Antigravity (AGY) Desktop / CLI and DeepSeek Harness (DSH `0.4.0-alpha.1`) on Windows x64. [DSH testing](docs/validation/2026-12-25-dsh-windows.md) covered Desktop Standard with a live model and the real CLI with simulated model responses. Creation mode and two-way Desktop/CLI use remain unverified. [AGY live acceptance](docs/acceptance.md) covers v0.1.0.
+Cuenib is a local long-term memory plugin for Antigravity (AGY) Desktop / CLI and DeepSeek Harness (DSH `0.4.0-alpha.1`) on Windows x64. DSH Desktop `standard`, `ptc`, `minimal`, and `cordis` modes have all been verified with live models ([earlier record](docs/validation/2026-12-25-dsh-windows.md) covers v0.2.0); two-way Desktop/CLI use remains unverified. [AGY live acceptance](docs/acceptance.md) covers v0.1.0, with v0.3.0 additionally tested live on Desktop for zero-memory saving and cross-session recall.
 
 > **Upgrading from v0.1.0** — v0.2.0 uses storage format v2. Back up the full AGY store before upgrading. A v1 store triggers `ROOT_CONFLICT` and stays intact. There is no automatic migration. Keep using v0.1.0 to access v1 data, or close AGY and move the old store aside to start a fresh v2 store.
 
@@ -49,6 +49,12 @@ node --test tests/dsh/*.test.mjs
 The two packaging scripts produce mutually exclusive archives (`dist/cuenib-windows-x64.zip` and `dist/cuenib-dsh-windows-x64.zip`) with SHA-256 checksums, then run smoke tests in temporary paths containing spaces and Chinese characters (plus `agy plugin validate --strict` when `agy` is available). Disabling, upgrading, or uninstalling either plugin leaves `~/.gemini/cuenib/` and `~/.dsh/cuenib/` intact.
 
 ## Maintaining memories
+
+On the first catalog delivery in a new session, even an empty catalog reminds the agent to check for lasting user conventions before starting work and to include a final check for verified lessons in multi-step task lists. DSH supports `standard`, `ptc`, `minimal`, and `cordis` (`chat` keeps the host allowlist): deliveries are wrapped in `<system-reminder>` and appended at the end of step messages, `ptc` prompts show `await tools.memory_*` usage, and `minimal` attaches compact core rules when `complete: true` clears the system prompt section. Later reminders fire selectively on correction/convention signals, an 8-turn interval, or once in long tool loops rather than every step.
+
+Both hosts block direct file-write and patch tools from mutating the Cuenib storage root while leaving read-only and shell tools unaffected. Conflict and precondition errors include the current revision or conflicting ID with the next step to self-correct. Diagnostics and catalog content take priority when space is limited.
+
+Agents should check for duplicates, skip temporary requests and sensitive information, and respect instructions against saving. Project conventions belong only to the current project. The reminder itself saves no conversation and cannot guarantee a tool call. To verify a saved convention, ask the agent to list and read it in a new session.
 
 **Prefer asking the agent to create, edit, rename and organize memories.** Ask it to check that the name, summary and body agree. For example, “Update the package manager convention to use pnpm in both the summary and the installation command.”
 

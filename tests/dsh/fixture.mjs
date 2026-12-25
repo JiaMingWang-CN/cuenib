@@ -132,13 +132,17 @@ export async function openHost(options = {}) {
         return session?.__remoteHost ?? undefined;
       },
     },
-    on(eventName, fn) {
+    on(eventName, fn, opts) {
       let list = listeners.get(eventName);
       if (!list) {
         list = [];
         listeners.set(eventName, list);
       }
-      list.push(fn);
+      if (opts?.prepend) {
+        list.unshift(fn);
+      } else {
+        list.push(fn);
+      }
       return () => {
         const cur = listeners.get(eventName);
         if (!cur) return;
@@ -287,6 +291,8 @@ export async function openHost(options = {}) {
     initRoot,
     seedNote,
     runPreStep: (payload, baseNext) => runWaterfall('agent/pre-step', payload, baseNext),
+    runAssemble: (assembly, context) =>
+      runWaterfall('system-prompt/assemble', assembly, context, async () => assembly),
     close,
   };
 }

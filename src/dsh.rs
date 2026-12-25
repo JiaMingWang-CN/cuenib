@@ -52,6 +52,10 @@ struct ProtocolRequest {
     delivery_id: Option<String>,
     #[serde(default)]
     force: Option<bool>,
+    #[serde(default)]
+    ptc: Option<bool>,
+    #[serde(default)]
+    rules_suppressed: Option<bool>,
 }
 
 fn validate_non_empty(val: &str, label: &str) -> Result<String> {
@@ -215,6 +219,11 @@ fn handle_request(raw: &str) -> Result<Value> {
             let _epoch = validate_non_empty(&scope.epoch, "scope.epoch")?;
             let message_id = validate_non_empty(message_id, "messageId")?;
             let force = req.force.unwrap_or(false);
+            let opts = crate::session::CatalogOptions {
+                ptc: req.ptc.unwrap_or(false),
+                rules_suppressed: req.rules_suppressed.unwrap_or(false),
+                reserve_bytes: 36,
+            };
 
             let root = ensure_root_initialized()?;
             let _session_lock = SessionLock::acquire(&root, &session)?;
@@ -227,6 +236,7 @@ fn handle_request(raw: &str) -> Result<Value> {
                 &scan.diagnostics,
                 &message_id,
                 force,
+                opts,
             )?;
             Ok(json!({
                 "message": message,

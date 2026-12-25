@@ -130,8 +130,16 @@ where
                     continue;
                 };
                 if stem != input.id && stem.to_ascii_lowercase() == target_lower {
+                    let rev_hint = if crate::catalog::verify_contained_file(&dir, &path).is_ok()
+                        && let Ok(raw) = fs::read(&path)
+                    {
+                        format!(" (current revision: {})", sha256_hex(&raw))
+                    } else {
+                        String::new()
+                    };
+                    let scope_name = input.scope.as_str();
                     return Err(CuenibError::exists(format!(
-                        "memory entry '{stem}' already exists in this scope"
+                        "memory entry '{stem}' already exists in this scope{rev_hint}. If updating this entry, call memory_read(scope='{scope_name}', id='{stem}') first, then retry memory_write with id='{stem}' and base=<returned revision> (omit expectAbsent). If this is a different topic, choose a distinct note.name and id."
                     )));
                 }
                 if crate::catalog::verify_contained_file(&dir, &path).is_ok()
@@ -142,11 +150,11 @@ where
                         continue;
                     }
                     let ex_norm = normalize_name(&ex_name);
+                    let existing_rev = sha256_hex(&existing_raw);
                     if ex_norm == norm_name
                         && ex_desc.trim() == norm_desc
                         && ex_body.trim_end() == norm_body
                     {
-                        let existing_rev = sha256_hex(&existing_raw);
                         return Ok(WriteResult {
                             scope: input.scope,
                             id: stem.to_string(),
@@ -156,8 +164,14 @@ where
                         });
                     }
                     if ex_norm == norm_name {
+                        let scope_name = input.scope.as_str();
+                        if stem.eq_ignore_ascii_case(&input.id) && stem != input.id {
+                            return Err(CuenibError::exists(format!(
+                                "memory entry '{stem}' already exists in this scope (current revision: {existing_rev}). If updating this entry, call memory_read(scope='{scope_name}', id='{stem}') first, then retry memory_write with id='{stem}' and base='{existing_rev}' (omit expectAbsent). If this is a different topic, choose a distinct note.name and id."
+                            )));
+                        }
                         return Err(CuenibError::name_conflict(format!(
-                            "an entry with the same normalized name already exists: '{stem}'"
+                            "an entry with the same normalized name already exists: id='{stem}' (current revision: {existing_rev}). If updating this entry, call memory_read(scope='{scope_name}', id='{stem}') first, then retry memory_write with id='{stem}' and base='{existing_rev}' (omit expectAbsent). If this is a different topic, choose a distinct note.name and id."
                         )));
                     }
                 }
@@ -207,24 +221,28 @@ where
     }
 
     // Update mode requires base matching BOTH session last_read and locked disk revision
+    let scope_name = input.scope.as_str();
     let Some(base) = input.base.as_deref().filter(|s| !s.is_empty()) else {
-        return Err(CuenibError::precondition_required(
-            "updating an existing memory requires reading it first and supplying base revision",
-        ));
+        return Err(CuenibError::precondition_required(format!(
+            "updating an existing memory requires reading it first and supplying base revision. Call memory_read(scope='{scope_name}', id='{}') first, then retry memory_write with base=<returned revision>.",
+            input.id
+        )));
     };
 
     let mut session = load_session_state(&root, &ctx.session);
     let read_key = read_state_key(ctx.project.as_deref(), input.scope, &input.id, false);
     let stamp = match session.last_read.get(&read_key) {
         None => {
-            return Err(CuenibError::precondition_required(
-                "must call memory_read on this entry in the current session before updating",
-            ));
+            return Err(CuenibError::precondition_required(format!(
+                "must call memory_read(scope='{scope_name}', id='{}') in the current session before updating, then retry memory_write with base=<returned revision>.",
+                input.id
+            )));
         }
         Some(stamp) if stamp.revision != base => {
-            return Err(CuenibError::conflict(
-                "base revision does not match the last version read in this session",
-            ));
+            return Err(CuenibError::conflict(format!(
+                "base revision does not match the last version read in this session (last read revision: {}). Call memory_read(scope='{scope_name}', id='{}') to confirm the latest content, or retry with base='{}'.",
+                stamp.revision, input.id, stamp.revision
+            )));
         }
         Some(stamp) => stamp,
     };
@@ -244,9 +262,10 @@ where
     let disk_rev = sha256_hex(&original_bytes);
     let instance = guarded.instance()?;
     if disk_rev != base || stamp.instance != instance {
-        return Err(CuenibError::conflict(
-            "memory entry changed on disk since last read; re-read and merge before retrying",
-        ));
+        return Err(CuenibError::conflict(format!(
+            "memory entry changed on disk since last read (current revision: {disk_rev}). Call memory_read(scope='{scope_name}', id='{}'), merge the latest content, then retry memory_write with base='{disk_rev}'.",
+            input.id
+        )));
     }
 
     let target = dir.join(format!("{new_id}.md"));
@@ -311,10 +330,13 @@ pub fn forget(ctx: &Context, input: Forget) -> Result<Removal> {
             "forget reason must be non-empty",
         ));
     }
+    let scope_name = input.scope.as_str();
+    let trash_arg = if input.trash { ", trash=true" } else { "" };
     if input.base.trim().is_empty() {
-        return Err(CuenibError::precondition_required(
-            "forgetting a memory requires reading it first and supplying base revision",
-        ));
+        return Err(CuenibError::precondition_required(format!(
+            "forgetting a memory requires reading it first and supplying base revision. Call memory_read(scope='{scope_name}', id='{}'{trash_arg}) first, then retry memory_forget with base=<returned revision>.",
+            input.id
+        )));
     }
 
     let root = ensure_root_initialized()?;
@@ -329,14 +351,16 @@ pub fn forget(ctx: &Context, input: Forget) -> Result<Removal> {
     let read_key = read_state_key(ctx.project.as_deref(), input.scope, &input.id, input.trash);
     let stamp = match session.last_read.get(&read_key) {
         None => {
-            return Err(CuenibError::precondition_required(
-                "must call memory_read on this entry in the current session before forgetting",
-            ));
+            return Err(CuenibError::precondition_required(format!(
+                "must call memory_read(scope='{scope_name}', id='{}'{trash_arg}) in the current session before forgetting, then retry memory_forget with base=<returned revision>.",
+                input.id
+            )));
         }
         Some(stamp) if stamp.revision != input.base => {
-            return Err(CuenibError::conflict(
-                "base revision does not match the last version read in this session",
-            ));
+            return Err(CuenibError::conflict(format!(
+                "base revision does not match the last version read in this session (last read revision: {}). Call memory_read(scope='{scope_name}', id='{}'{trash_arg}) first, or retry with base='{}'.",
+                stamp.revision, input.id, stamp.revision
+            )));
         }
         Some(stamp) => stamp,
     };
@@ -355,9 +379,10 @@ pub fn forget(ctx: &Context, input: Forget) -> Result<Removal> {
     let original_bytes = guarded.read_all()?;
     let disk_rev = sha256_hex(&original_bytes);
     if disk_rev != input.base || stamp.instance != guarded.instance()? {
-        return Err(CuenibError::conflict(
-            "memory entry changed on disk since last read; re-read before forgetting",
-        ));
+        return Err(CuenibError::conflict(format!(
+            "memory entry changed on disk since last read (current revision: {disk_rev}). Call memory_read(scope='{scope_name}', id='{}'{trash_arg}) first, then retry memory_forget with base='{disk_rev}'.",
+            input.id
+        )));
     }
 
     if input.permanent {
@@ -449,10 +474,12 @@ pub fn restore(ctx: &Context, input: Restore) -> Result<Entry> {
             "restore reason must be non-empty",
         ));
     }
+    let scope_name = input.scope.as_str();
     if input.base.trim().is_empty() {
-        return Err(CuenibError::precondition_required(
-            "restoring a memory requires reading the trash entry first and supplying base revision",
-        ));
+        return Err(CuenibError::precondition_required(format!(
+            "restoring a memory requires reading the trash entry first and supplying base revision. Call memory_read(scope='{scope_name}', id='{}', trash=true) first, then retry memory_restore with base=<returned revision>.",
+            input.id
+        )));
     }
 
     let root = ensure_root_initialized()?;
@@ -467,14 +494,16 @@ pub fn restore(ctx: &Context, input: Restore) -> Result<Entry> {
     let trash_read_key = read_state_key(ctx.project.as_deref(), input.scope, &input.id, true);
     let stamp = match session.last_read.get(&trash_read_key) {
         None => {
-            return Err(CuenibError::precondition_required(
-                "must call memory_read(trash=true) on this specific trash entry before restoring",
-            ));
+            return Err(CuenibError::precondition_required(format!(
+                "must call memory_read(scope='{scope_name}', id='{}', trash=true) on this specific trash entry before restoring, then retry memory_restore with base=<returned revision>.",
+                input.id
+            )));
         }
         Some(stamp) if stamp.revision != input.base => {
-            return Err(CuenibError::conflict(
-                "base revision does not match the last version read for this trash entry",
-            ));
+            return Err(CuenibError::conflict(format!(
+                "base revision does not match the last version read for this trash entry (last read revision: {}). Call memory_read(scope='{scope_name}', id='{}', trash=true) first, or retry with base='{}'.",
+                stamp.revision, input.id, stamp.revision
+            )));
         }
         Some(stamp) => stamp,
     };
@@ -489,9 +518,10 @@ pub fn restore(ctx: &Context, input: Restore) -> Result<Entry> {
     let bytes = guarded.read_all()?;
     let disk_rev = sha256_hex(&bytes);
     if disk_rev != input.base || stamp.instance != guarded.instance()? {
-        return Err(CuenibError::conflict(
-            "trash entry changed on disk since last read; re-read before restoring",
-        ));
+        return Err(CuenibError::conflict(format!(
+            "trash entry changed on disk since last read (current revision: {disk_rev}). Call memory_read(scope='{scope_name}', id='{}', trash=true) first, then retry memory_restore with base='{disk_rev}'.",
+            input.id
+        )));
     }
 
     let (name, description, body) = parse_memory_bytes(&bytes)?;

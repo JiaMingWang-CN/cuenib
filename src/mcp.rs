@@ -64,7 +64,7 @@ impl CuenibServer {
             Tool::new(
                 Cow::Borrowed("memory_write"),
                 Cow::Borrowed(
-                    "Create a new memory (expectAbsent=true) or update an existing one using the revision from memory_read (base).",
+                    "Save a reusable preference, project convention or verified correction after checking memory_list. For a new note set id=note.name and expectAbsent=true. For updates use the existing id and set base to the revision from memory_read.",
                 ),
                 Arc::new(memory_write_schema),
             ),
@@ -122,7 +122,12 @@ impl CuenibServer {
 
         let clean_args = strip_internal_fields(&args);
         match operations::execute(&ctx, name, &clean_args) {
-            Ok(val) => Self::json_ok(val),
+            Ok(val) => {
+                let is_mutation =
+                    matches!(name, "memory_write" | "memory_forget" | "memory_restore");
+                crate::host::record_tool_activity(&ctx.session, is_mutation);
+                Self::json_ok(val)
+            }
             Err(err) => Self::json_err(&err),
         }
     }

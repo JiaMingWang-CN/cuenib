@@ -63,6 +63,11 @@ fn create_dedup_name_conflict_case_alias_and_sensitive_rejection() {
     );
     assert_eq!(alias["isError"], json!(true));
     assert_eq!(alias["code"], "EXISTS");
+    assert!(
+        alias["message"].as_str().unwrap().contains(&rev1)
+            && alias["message"].as_str().unwrap().contains("memory_read"),
+        "expected self-correction hint with revision: {alias}"
+    );
 
     // Exact same content returns unchanged (no duplicate write)
     let dup = fx.call_bound(
@@ -104,6 +109,14 @@ fn create_dedup_name_conflict_case_alias_and_sensitive_rejection() {
     );
     assert_eq!(name_conf["isError"], json!(true));
     assert_eq!(name_conf["code"], "NAME_CONFLICT");
+    assert!(
+        name_conf["message"].as_str().unwrap().contains(&rev1)
+            && name_conf["message"]
+                .as_str()
+                .unwrap()
+                .contains("different topic"),
+        "expected self-correction hint for NAME_CONFLICT: {name_conf}"
+    );
 
     // Sensitive content rejected and not written
     let secret = fx.call_bound(
@@ -172,6 +185,13 @@ fn update_requires_read_merges_manual_edit_and_rejects_stale_base() {
     );
     assert_eq!(no_read["isError"], json!(true));
     assert_eq!(no_read["code"], "PRECONDITION_REQUIRED");
+    assert!(
+        no_read["message"]
+            .as_str()
+            .unwrap()
+            .contains("memory_read(scope='global', id='pkg-mgr')"),
+        "expected self-correction hint for PRECONDITION_REQUIRED: {no_read}"
+    );
 
     // Read body to establish baseline
     let read1 = fx.call_bound(

@@ -217,6 +217,39 @@ fn benchmark_sizes_10_50_100_500_1000_fit_budget_and_dedup_same_name() {
 }
 
 #[test]
+fn first_empty_catalog_guides_once_without_persisting_a_note() {
+    let mut fx = Fixture::new("first-empty");
+    let ws = fx.base_dir.join("project");
+    fs::create_dir_all(&ws).unwrap();
+    let request = json!({
+        "hookEventName":"PreInvocation", "conversationId":"first",
+        "workspacePaths":[ws], "invocationNum":0
+    });
+    let first = fx.hook(request.clone());
+    let msg = first["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .expect("empty workspace needs initial guidance");
+    assert!(msg.contains("memory_list({})") && msg.contains("memory_write"));
+    assert!(msg.contains("project") && msg.len() < 768);
+    assert_eq!(fx.hook(request.clone()), json!({}));
+    assert_eq!(fx.hook(json!({"hookEventName":"PreInvocation"})), json!({}));
+    let list = fx.call_bound("first", std::slice::from_ref(&ws), "memory_list", json!({}));
+    assert_eq!(list["items"], json!([]));
+    let global = fx.hook(json!({"hookEventName":"PreInvocation","conversationId":"global"}));
+    assert!(global.to_string().contains("仅全局"));
+    let dir = fx.root_dir().join("global");
+    fs::write(dir.join("bad.md"), "BROKEN_PRIVATE").unwrap();
+    let warning = fx.hook(request.clone()).to_string();
+    assert!(warning.contains("诊断提示") && !warning.contains("BROKEN_PRIVATE"));
+    assert_eq!(fx.hook(request.clone()), json!({}));
+    fs::remove_file(dir.join("bad.md")).unwrap();
+    write_memory(&dir, "note", "note", "摘要", "PRIVATE_BODY");
+    let update = fx.hook(request).to_string();
+    assert!(update.contains("摘要") && !update.contains("PRIVATE_BODY"));
+    assert!(!update.contains("memory_write"));
+}
+
+#[test]
 fn pre_invocation_lifecycle_dedup_switch_recovery_and_summary_stale() {
     let mut fx = Fixture::new("lifecycle");
     let ws1 = fx.base_dir.join("ws-1");
@@ -377,4 +410,147 @@ fn pre_invocation_lifecycle_dedup_switch_recovery_and_summary_stale() {
         .as_str()
         .expect("expected 2->0 invalidation notice");
     assert!(empty_msg.contains("移除 2"), "got: {empty_msg}");
+}
+
+#[test]
+fn agy_interval_and_long_loop_reminders_reset_on_tool_activity() {
+    let mut fx = Fixture::new("agy-reminders");
+    let ws = fx.base_dir.join("ws-rem");
+    fs::create_dir_all(&ws).unwrap();
+
+    // First turn delivers empty catalog with checklist hint
+    let h0 = fx.hook(json!({
+        "hookEventName": "PreInvocation",
+        "conversationId": "sess-r",
+        "workspacePaths": [ws.to_string_lossy()],
+        "invocationNum": 0,
+        "initialNumSteps": 1
+    }));
+    let msg0 = h0["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .expect("expected initial catalog");
+    assert!(msg0.contains("清单"), "expected checklist hint: {msg0}");
+
+    // Turns 2..8 stay silent (initialNumSteps strictly increases)
+    for step in 2..=8u64 {
+        let h = fx.hook(json!({
+            "hookEventName": "PreInvocation",
+            "conversationId": "sess-r",
+            "workspacePaths": [ws.to_string_lossy()],
+            "invocationNum": 0,
+            "initialNumSteps": step
+        }));
+        assert_eq!(h, json!({}), "step={step} should stay silent");
+    }
+
+    // Repeating same initialNumSteps does not advance counter
+    let h_dup = fx.hook(json!({
+        "hookEventName": "PreInvocation",
+        "conversationId": "sess-r",
+        "workspacePaths": [ws.to_string_lossy()],
+        "invocationNum": 0,
+        "initialNumSteps": 8
+    }));
+    assert_eq!(h_dup, json!({}));
+
+    // 8th new turn triggers short interval reminder
+    let h9 = fx.hook(json!({
+        "hookEventName": "PreInvocation",
+        "conversationId": "sess-r",
+        "workspacePaths": [ws.to_string_lossy()],
+        "invocationNum": 0,
+        "initialNumSteps": 9
+    }));
+    let msg9 = h9["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .expect("expected interval reminder");
+    assert!(msg9.contains("memory_list({})"), "got: {msg9}");
+
+    // Long loop triggers once at invocationNum >= 10
+    let hl1 = fx.hook(json!({
+        "hookEventName": "PreInvocation",
+        "conversationId": "sess-r",
+        "workspacePaths": [ws.to_string_lossy()],
+        "invocationNum": 10,
+        "initialNumSteps": 20
+    }));
+    assert!(
+        hl1["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap()
+            .contains("连续执行多步")
+    );
+    let hl2 = fx.hook(json!({
+        "hookEventName": "PreInvocation",
+        "conversationId": "sess-r",
+        "workspacePaths": [ws.to_string_lossy()],
+        "invocationNum": 11,
+        "initialNumSteps": 21
+    }));
+    assert_eq!(hl2, json!({}));
+
+    // Calling read-only memory_list returns a just-in-time hint and resets the interval counter,
+    // without muting the long-loop wrap-up reminder.
+    let list_res = fx.call_bound(
+        "sess-r",
+        std::slice::from_ref(&ws),
+        "memory_list",
+        json!({}),
+    );
+    let hint = list_res["hint"]
+        .as_str()
+        .expect("expected hint in memory_list result");
+    assert!(hint.contains("expectAbsent") && hint.contains("memory_write"));
+    let h_after = fx.hook(json!({
+        "hookEventName": "PreInvocation",
+        "conversationId": "sess-r",
+        "workspacePaths": [ws.to_string_lossy()],
+        "invocationNum": 0,
+        "initialNumSteps": 30
+    }));
+    assert_eq!(h_after, json!({}));
+
+    let h_loop_after_read = fx.hook(json!({
+        "hookEventName": "PreInvocation",
+        "conversationId": "sess-r",
+        "workspacePaths": [ws.to_string_lossy()],
+        "invocationNum": 10,
+        "initialNumSteps": 31
+    }));
+    assert!(
+        h_loop_after_read["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap()
+            .contains("连续执行多步"),
+        "read-only memory_list must not mute long-loop reminder: {h_loop_after_read}"
+    );
+
+    // Next turn after mutating memory_write silences the long-loop reminder for that turn.
+    let _ = fx.hook(json!({
+        "hookEventName": "PreInvocation",
+        "conversationId": "sess-r",
+        "workspacePaths": [ws.to_string_lossy()],
+        "invocationNum": 0,
+        "initialNumSteps": 35
+    }));
+    let wr = fx.call_bound(
+        "sess-r",
+        std::slice::from_ref(&ws),
+        "memory_write",
+        json!({
+            "scope": "project",
+            "id": "conv-1",
+            "expectAbsent": true,
+            "note": { "name": "conv-1", "description": "desc", "body": "body" }
+        }),
+    );
+    assert_eq!(wr["status"], "created");
+    let h_loop_after_write = fx.hook(json!({
+        "hookEventName": "PreInvocation",
+        "conversationId": "sess-r",
+        "workspacePaths": [ws.to_string_lossy()],
+        "invocationNum": 10,
+        "initialNumSteps": 36
+    }));
+    assert_eq!(h_loop_after_write, json!({}));
 }

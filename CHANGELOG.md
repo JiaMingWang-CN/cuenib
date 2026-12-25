@@ -1,5 +1,17 @@
 # Cuenib 变更记录
 
+## v0.3.0 (2026-12-25)
+
+- 精简两端常驻规则为 4 条核心语义判断准则，并补齐长任务清单收尾检查提示。
+- 增强 Rust 服务端 `EXISTS`、`NAME_CONFLICT`、`CONFLICT` 和 `PRECONDITION_REQUIRED` 的报错自纠 Hint，附带当前版本或冲突 ID 及下一步调用指引（不泄露正文）。
+- 升级 DSH 全模式投递：使用 `{ prepend: true }` 将目录与轻提醒包裹在 `<system-reminder>` 中并追加到消息末尾；`ptc` 模式明写 `await tools.memory_*` 调用示例；`minimal` 等 `complete: true` 预设清空系统规则时自动在首轮目录附带精简核心准则；支持信号词、8 轮间隔和长循环（`step >= 12`）单次收尾提醒，调用记忆工具后清零。`chat` 预设仍遵循宿主白名单。
+- 升级 AGY 提醒策略：在 `invocationNum == 0` 且 `initialNumSteps` 递增满 8 轮时补充轻量提醒，在 `invocationNum >= 10` 长循环内最多触发 1 次收尾自检，成功调用记忆工具后清零。
+- 在 AGY `PreToolUse` 和 DSH `tools/pre-execute` 增加文件写入/补丁类工具硬拦截，禁止直接改写记忆库目录（`~/.gemini/cuenib/`、`~/.dsh/cuenib/`），放行只读与 Shell 工具。
+- 修正长循环收尾自检静音条件：仅写操作（`memory_write` / `memory_forget` / `memory_restore`）静音当轮长循环提醒，只读 `memory_list` / `memory_read` 仅重置间隔计数。
+- 在 `memory_list` 返回结果附带 1 行即时 `hint`，说明新建 `expectAbsent` 与更新 `base` 写法（补齐 AGY Lazy MCP 查重后直接写入的参数指引）。
+- 修复 DSH 仅通过 `run_code` 提供记忆工具时跳过目录投递的问题。按当前 Agent 的可见注册项核对工具，隐藏或被其他实现替代时不投递。
+- 目录扫描出现异常时显示诊断数量，省略写入提醒。诊断数量变化后重新投递。
+
 ## v0.2.0 (2026-12-25)
 
 - **升级注意**：两端使用 v2 存储格式。v0.1.0 的 v1 库会触发 `ROOT_CONFLICT`，原件保留，不自动迁移。升级前请完整备份。项目按规范化后的完整工作区路径隔离，子目录和不同 Git 工作树不再共享。记忆名称即 ID，改名后旧 ID 失效。

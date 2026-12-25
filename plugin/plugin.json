@@ -1,7 +1,7 @@
 {
   "name": "cuenib",
   "displayName": "Cuenib",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Local long-term memory plugin for Antigravity Desktop and CLI on Windows.",
   "homepage": "https://github.com/JiaMingWang-CN/cuenib",
   "repository": "https://github.com/JiaMingWang-CN/cuenib",

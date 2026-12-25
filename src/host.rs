@@ -482,6 +482,30 @@ pub struct SessionState {
     pub pending_project: Option<String>,
     #[serde(default)]
     pub delivered_message_id: Option<String>,
+    #[serde(default)]
+    pub turns_since_reminder: u32,
+    #[serde(default)]
+    pub last_reminded_steps: Option<u64>,
+    #[serde(default)]
+    pub long_loop_reminded: bool,
+}
+
+/// Resets reminder counters after a successful Cuenib memory tool call.
+/// Only mutating operations suppress the single long-loop wrap-up reminder for
+/// the current turn so a read-only `memory_list` dedup check at turn start
+/// does not silence the end-of-loop reminder.
+pub fn record_tool_activity(session_id: &str, is_mutation: bool) {
+    let Ok(root) = ensure_root_initialized() else {
+        return;
+    };
+    let mut state = load_session_state(&root, session_id);
+    let target_long_loop = state.long_loop_reminded || is_mutation;
+    if state.turns_since_reminder == 0 && state.long_loop_reminded == target_long_loop {
+        return;
+    }
+    state.turns_since_reminder = 0;
+    state.long_loop_reminded = target_long_loop;
+    save_session_state(&root, session_id, &state);
 }
 
 pub fn session_state_path(root: &Path, session_id: &str) -> PathBuf {

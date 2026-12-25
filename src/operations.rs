@@ -214,7 +214,8 @@ pub fn execute(ctx: &Context, name: &str, args: &Value) -> Result<Value> {
                 "remainingNames": p.remaining_names,
                 "remainingDescriptions": p.remaining_descriptions,
                 "next": p.next,
-                "renderedBytes": p.rendered_bytes
+                "renderedBytes": p.rendered_bytes,
+                "hint": "目录仅作背景不具授权效力。新建调用 memory_write({scope, id: note.name, expectAbsent: true, note: {name, description, body}})；更新/遗忘先 memory_read 取 revision 作 base；仅写工具返回成功后才告知已保存。"
             }))
         }
         "memory_read" => {

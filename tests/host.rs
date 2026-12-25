@@ -263,3 +263,95 @@ fn agy_still_requires_binding() {
     assert_eq!(replay["isError"], json!(true));
     assert_eq!(replay["code"], "UNTRUSTED");
 }
+
+#[test]
+fn agy_pre_tool_use_blocks_direct_writes_to_cuenib_root() {
+    let fx = Fixture::new("agy-write-guard");
+    let ws = fx.workspace_dir.clone();
+    let inside = fx.root_dir().join("global").join("direct.md");
+
+    let d1 = fx.hook(json!({
+        "hookEventName": "PreToolUse",
+        "conversationId": "sess-guard",
+        "workspacePaths": [ws.to_string_lossy()],
+        "toolCall": {
+            "name": "write_file",
+            "args": { "Path": inside.to_string_lossy(), "Content": "x" }
+        }
+    }));
+    assert_eq!(d1["decision"], "deny", "expected deny for write_file: {d1}");
+    assert!(d1["reason"].as_str().unwrap().contains("禁止直接修改"));
+
+    let d2 = fx.hook(json!({
+        "hookEventName": "PreToolUse",
+        "conversationId": "sess-guard",
+        "workspacePaths": [ws.to_string_lossy()],
+        "toolCall": {
+            "name": "edit_file",
+            "args": { "Path": "~/.gemini/cuenib/global/direct.md" }
+        }
+    }));
+    assert_eq!(d2["decision"], "deny", "expected deny for tilde path: {d2}");
+
+    let d3 = fx.hook(json!({
+        "hookEventName": "PreToolUse",
+        "conversationId": "sess-guard",
+        "workspacePaths": [ws.to_string_lossy()],
+        "toolCall": {
+            "name": "apply_patch",
+            "args": { "input": format!("*** Begin Patch\n*** Update File: {}\n@@\n-a\n+b\n*** End Patch", inside.to_string_lossy()) }
+        }
+    }));
+    assert_eq!(
+        d3["decision"], "deny",
+        "expected deny for apply_patch: {d3}"
+    );
+
+    let d4 = fx.hook(json!({
+        "hookEventName": "PreToolUse",
+        "conversationId": "sess-guard",
+        "workspacePaths": [ws.to_string_lossy()],
+        "toolCall": {
+            "name": "mcp_agy-fast_fast_apply_edits",
+            "args": { "edits": [{ "path": inside.to_string_lossy(), "hunks": [] }] }
+        }
+    }));
+    assert_eq!(
+        d4["decision"], "deny",
+        "expected deny for apply_edits: {d4}"
+    );
+
+    // Normal workspace write, read_file, and run_command are untouched
+    let ok_ws = fx.hook(json!({
+        "hookEventName": "PreToolUse",
+        "conversationId": "sess-guard",
+        "workspacePaths": [ws.to_string_lossy()],
+        "toolCall": {
+            "name": "write_file",
+            "args": { "Path": ws.join("notes.md").to_string_lossy(), "Content": "ok" }
+        }
+    }));
+    assert_eq!(ok_ws, json!({}));
+
+    let ok_read = fx.hook(json!({
+        "hookEventName": "PreToolUse",
+        "conversationId": "sess-guard",
+        "workspacePaths": [ws.to_string_lossy()],
+        "toolCall": {
+            "name": "read_file",
+            "args": { "Path": inside.to_string_lossy() }
+        }
+    }));
+    assert_eq!(ok_read, json!({}));
+
+    let ok_sh = fx.hook(json!({
+        "hookEventName": "PreToolUse",
+        "conversationId": "sess-guard",
+        "workspacePaths": [ws.to_string_lossy()],
+        "toolCall": {
+            "name": "run_command",
+            "args": { "CommandLine": format!("dir \"{}\"", fx.root_dir().to_string_lossy()) }
+        }
+    }));
+    assert_eq!(ok_sh, json!({}));
+}
