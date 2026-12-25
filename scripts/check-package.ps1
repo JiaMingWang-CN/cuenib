@@ -28,6 +28,7 @@ if (-not $SkipCopy) {
     Remove-Item -LiteralPath $distDir -Recurse -Force
   }
   New-Item -ItemType Directory -Force -Path (Join-Path $distDir "bin") | Out-Null
+  Copy-Item -LiteralPath (Join-Path $repoRoot "LICENSE") -Destination $distDir
   foreach ($fileName in @("plugin.json", "hooks.json", "mcp_config.json")) {
     Copy-Item -LiteralPath (Join-Path $pluginSrc $fileName) -Destination (Join-Path $distDir $fileName) -Force
   }
@@ -49,6 +50,7 @@ Assert-FilePresent -Path (Join-Path $distDir "hooks.json") -Label "hooks config"
 Assert-FilePresent -Path (Join-Path $distDir "mcp_config.json") -Label "MCP config"
 Assert-FilePresent -Path (Join-Path $distDir "rules\AGENTS.md") -Label "plugin rules"
 Assert-FilePresent -Path (Join-Path $distDir "bin\cuenib.exe") -Label "plugin executable"
+Assert-FilePresent -Path (Join-Path $distDir "LICENSE") -Label "license"
 
 $mcpCfg = Get-Content -LiteralPath (Join-Path $distDir "mcp_config.json") -Raw | ConvertFrom-Json
 $server = $mcpCfg.mcpServers.cuenib

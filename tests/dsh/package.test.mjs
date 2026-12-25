@@ -92,6 +92,7 @@ test('clean_install_tree', () => {
 
   if (existsSync(AGY_ARCHIVE)) {
     const agyEntries = listZipEntries(AGY_ARCHIVE);
+    assert.ok(agyEntries.includes('LICENSE'), 'AGY archive must include LICENSE');
     assert.equal(
       agyEntries.some((e) => e === 'dsh' || e.startsWith('dsh/')),
       false,

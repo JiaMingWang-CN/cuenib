@@ -18,7 +18,7 @@
 
 | 归档 | SHA-256 | 隔离烟测 |
 | --- | --- | --- |
-| `dist/cuenib-windows-x64.zip`（AGY 插件包，排除 `dsh` 子树） | `b64b7e26b25ab10c48f4668a17556c0f076fddd23eed93f41f882ab422f364e4` | 通过（中文/空格路径双入口烟测 + `agy plugin validate --strict`） |
+| `dist/cuenib-windows-x64.zip`（AGY 插件包，排除 `dsh` 子树） | `40c9beb4136d6dc1213b77436f8036336dfd6c96cb2f74a21970c1d7f8d03c4c` | 通过（中文/空格路径双入口烟测 + `agy plugin validate --strict`） |
 | `dist/cuenib-dsh-windows-x64.zip`（DSH Host bundle，排除 AGY `hooks.json`/`mcp_config.json`/`plugin.json`） | `6e044e80bbaa81d8fc428c5ff9d5b79c5ccf303a376eb4524ce61fd6af67c084` | 通过（中文/空格路径解压、严格 Cordis Proxy、清单校验、五工具写读与首轮目录投递烟测） |
 
 ## 2.1 本机实测发现并修复的阻断缺陷
