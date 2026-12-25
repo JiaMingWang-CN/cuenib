@@ -1,5 +1,17 @@
 # Cuenib 变更记录
 
+## v0.2.0 (2026-12-25)
+
+- **升级注意**：两端使用 v2 存储格式。v0.1.0 的 v1 库会触发 `ROOT_CONFLICT`，原件保留，不自动迁移。升级前请完整备份。项目按规范化后的完整工作区路径隔离，子目录和不同 Git 工作树不再共享。记忆名称即 ID，改名后旧 ID 失效。
+- AGY 和 DSH 的 `memory_list` 均明确用 `{}` 查询，按返回项的 `scope` 筛选，支持 `trash` 和 `cursor`。
+
+- **DeepSeek Harness（DSH `0.4.0-alpha.1`）原生 Host bundle 接入（Windows x64）**：
+  - 提取 `src/operations.rs` 共享五工具契约与已授权执行，保持 AGY `PreToolUse` → MCP 一次性绑定不变（`tests/host.rs`、`tests/roundtrip.rs`）。
+  - 新增 `src/dsh.rs`、`src/dsh_ticket.rs` 与 `cuenib dsh` 私有协议 v1（`schemas`、`issue`、`invoke`、`plan`、`confirm`），一次性锁定 `~/.dsh/cuenib/`（忽略 `DSH_HOME`），防祖先联接与硬链接读取，并增加跨进程 `SessionLock`（先会话锁再域锁）。
+  - 新增 `plugin/dsh/` 原生 Cordis Host bundle（`index.mjs`、`bridge.mjs`、`scope.mjs`、`delivery.mjs`、`rules.md`、`package.json`、`cordis.patch.yml`、双语 locale），按 `exec.token` 绑定本地范围快照、区分写后断管 `OUTCOME_UNKNOWN`、仅在 `user/message` 提交后确认目录且保留并发 `last_read`。
+  - 新增 `scripts/check-dsh-package.ps1` 与 `tests/dsh/*.test.mjs`，更新 `scripts/check-package.ps1` 排除 `dsh` 子树，接入 `.github/workflows/windows.yml`（Node `26.13.0`）。
+  - [DSH 验证记录](docs/validation/2026-12-25-dsh-windows.md)覆盖真实 Desktop 标准模式与模拟模型响应的真实 CLI。创造模式和跨入口双向会话尚未验证。CLI 的 `read-only` 预设仍允许写入记忆库。
+
 ## v0.1.0 (2026-12-24)
 
 - **本地可构建插件实现（Task 1–6）**：

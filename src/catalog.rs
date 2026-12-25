@@ -61,20 +61,25 @@ pub fn scope_dir(root: &Path, ctx_project: Option<&str>, scope: Scope) -> Result
             let pid = ctx_project.ok_or_else(|| {
                 CuenibError::scope_denied("no unambiguous project scope is active for this session")
             })?;
-            Ok(root.join("projects").join(pid))
+            crate::scope::project_dir(root, pid, false)
         }
     }
 }
 
 pub fn is_valid_memory_id(id: &str) -> bool {
-    if id.is_empty() || id.len() > 120 {
+    if id.is_empty()
+        || id.len() > 120
+        || id.trim() != id
+        || id.contains(".tx-")
+        || id.chars().any(char::is_control)
+    {
         return false;
     }
     if id.starts_with('.') || id.ends_with('.') || id.ends_with(' ') {
         return false;
     }
     if id.contains('/')
-        || id.contains('\\').then_some(()).is_some()
+        || id.contains('\\')
         || id.contains(':')
         || id.contains('*')
         || id.contains('?')
@@ -226,7 +231,7 @@ pub fn parse_memory_bytes(raw: &[u8]) -> Result<(String, String, String)> {
     let fm: FrontMatter = serde_saphyr::from_str(yaml_part)
         .map_err(|_| CuenibError::corrupt_file("invalid YAML frontmatter"))?;
 
-    let name = fm.name.trim().to_string();
+    let name = fm.name;
     let description = fm.description.trim().to_string();
     if name.is_empty() || description.is_empty() {
         return Err(CuenibError::corrupt_file(
@@ -394,7 +399,7 @@ pub fn scan_with_diagnostics(ctx: &crate::contracts::Context, trash: bool) -> Re
                 });
                 continue;
             }
-            if !trash && !is_valid_memory_id(stem) {
+            if !is_valid_memory_id(stem) {
                 diagnostics.push(ScanDiagnostic {
                     scope,
                     file: file_name.to_string(),
@@ -414,7 +419,7 @@ pub fn scan_with_diagnostics(ctx: &crate::contracts::Context, trash: bool) -> Re
                 continue;
             }
 
-            let raw = match fs::read(&path) {
+            let (raw, instance) = match crate::windows::read_instance(&path) {
                 Ok(b) => b,
                 Err(_) => {
                     diagnostics.push(ScanDiagnostic {
@@ -440,6 +445,15 @@ pub fn scan_with_diagnostics(ctx: &crate::contracts::Context, trash: bool) -> Re
                 }
             };
 
+            if !is_valid_memory_id(&name) || (!trash && stem != name) {
+                diagnostics.push(ScanDiagnostic {
+                    scope,
+                    file: file_name.to_string(),
+                    code: "INVALID_INPUT",
+                    message: "memory name does not match its filename".into(),
+                });
+                continue;
+            }
             let s_hash = summary_hash(&name, &description);
             let b_hash = body_hash(&body);
             let summary_stale = if trash {
@@ -455,7 +469,7 @@ pub fn scan_with_diagnostics(ctx: &crate::contracts::Context, trash: bool) -> Re
                 false
             } else {
                 match session.last_read.get(&state_key) {
-                    Some(read_rev) => read_rev != &revision,
+                    Some(stamp) => stamp.revision != revision || stamp.instance != instance,
                     None => false,
                 }
             };
@@ -541,10 +555,15 @@ pub fn read_inner(
     }
     verify_contained_file(&target_dir, &path)?;
 
-    let raw = fs::read(&path).map_err(|_| CuenibError::io("failed to read memory file"))?;
+    let (raw, instance) = crate::windows::read_instance(&path)?;
     let revision = sha256_hex(&raw);
     let (name, description, body) = parse_memory_bytes(&raw)?;
 
+    if !is_valid_memory_id(&name) || (!trash && item.id != name) {
+        return Err(CuenibError::invalid_input(
+            "memory name does not match its filename",
+        ));
+    }
     let s_hash = summary_hash(&name, &description);
     let b_hash = body_hash(&body);
     let summary_stale = if trash {
@@ -560,7 +579,13 @@ pub fn read_inner(
     // Record last read revision in session state (NO body stored).
     let mut session = load_session_state(&root, &ctx.session);
     let key = read_state_key(ctx.project.as_deref(), item.scope, &item.id, trash);
-    session.last_read.insert(key, revision.clone());
+    session.last_read.insert(
+        key,
+        crate::host::ReadStamp {
+            revision: revision.clone(),
+            instance,
+        },
+    );
     session.project = ctx.project.clone();
     save_session_state(&root, &ctx.session, &session);
 

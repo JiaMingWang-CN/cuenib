@@ -1,25 +1,16 @@
-use crate::contracts::Result;
-use crate::host::sha256_hex;
+use crate::catalog::is_reparse_point;
+use crate::contracts::{CuenibError, ROOT_VERSION, Result};
+use crate::host::{random_hex, sha256_hex};
+use crate::windows::{ScopeLock, exclusive_create_via_move, move_exclusive};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Resolves the canonical project identifier from host-supplied workspace roots.
-///
-/// - Linked git worktrees and subdirectories of the same repository share one ID
-///   based on the local git common directory.
-/// - Independent clones and nested independent repositories get distinct IDs.
-/// - Non-git directories are keyed by their canonical root path.
-/// - Multiple distinct roots produce ambiguity (`Ok(None)` = global only) unless
-///   `active_root` uniquely selects one root.
-/// - Resolution errors never guess upward to a parent repository.
+/// Keep the canonical host root inside the binding. Never join this absolute path
+/// directly onto the memory root.
 pub fn resolve_project(roots: &[PathBuf], active_root: Option<&Path>) -> Result<Option<String>> {
-    if let Some(active) = active_root {
-        return Ok(Some(project_id_for_root(active)?));
-    }
-
     if roots.is_empty() {
-        return Ok(None);
+        return active_root.map(project_id_for_root).transpose();
     }
 
     let mut unique = BTreeSet::new();
@@ -35,6 +26,10 @@ pub fn resolve_project(roots: &[PathBuf], active_root: Option<&Path>) -> Result<
         }
     }
 
+    if let Some(active) = active_root {
+        let id = project_id_for_root(active)?;
+        return Ok(unique.take(&id));
+    }
     if unique.len() == 1 {
         Ok(unique.into_iter().next())
     } else {
@@ -43,17 +38,24 @@ pub fn resolve_project(roots: &[PathBuf], active_root: Option<&Path>) -> Result<
 }
 
 pub fn project_id_for_root(root: &Path) -> Result<String> {
-    let canonical = canonicalize_path(root)?;
-    let key_path = find_git_common_dir(&canonical).unwrap_or(canonical);
-    let normalized = normalize_windows_key(&key_path);
-    let digest = sha256_hex(normalized.as_bytes());
-    Ok(format!("p-{}", &digest[..16]))
+    if !root.is_absolute() || !root.is_dir() {
+        return Err(CuenibError::scope_denied(
+            "workspace must be an absolute directory",
+        ));
+    }
+    let path = canonicalize_path(root)?;
+    path.into_os_string()
+        .into_string()
+        .map_err(|_| CuenibError::scope_denied("invalid workspace encoding"))
 }
 
 pub fn canonicalize_path(path: &Path) -> Result<PathBuf> {
     let canon = fs::canonicalize(path).map_err(|e| {
         crate::contracts::CuenibError::scope_denied(format!("cannot resolve root: {e}"))
     })?;
+    if canon.to_str().is_none() {
+        return Err(CuenibError::scope_denied("invalid workspace encoding"));
+    }
     Ok(strip_verbatim_prefix(&canon))
 }
 
@@ -68,62 +70,99 @@ pub fn strip_verbatim_prefix(path: &Path) -> PathBuf {
     }
 }
 
-pub fn normalize_windows_key(path: &Path) -> String {
-    let clean = strip_verbatim_prefix(path);
-    clean
-        .to_string_lossy()
-        .replace('\\', "/")
-        .trim_end_matches('/')
-        .to_ascii_lowercase()
-}
-
-fn find_git_common_dir(start: &Path) -> Option<PathBuf> {
-    let mut cur = Some(start);
-    while let Some(dir) = cur {
-        let dot_git = dir.join(".git");
-        if let Ok(meta) = fs::symlink_metadata(&dot_git) {
-            if meta.is_dir() {
-                return resolve_common_dir(&dot_git);
-            }
-            if meta.is_file() {
-                let text = fs::read_to_string(&dot_git).ok()?;
-                let gitdir_raw = text
-                    .lines()
-                    .find_map(|l| l.trim().strip_prefix("gitdir:"))?
-                    .trim();
-                let gitdir_path = PathBuf::from(gitdir_raw);
-                let resolved_gitdir = if gitdir_path.is_absolute() {
-                    gitdir_path
-                } else {
-                    dir.join(gitdir_path)
-                };
-                let canon_gitdir = fs::canonicalize(&resolved_gitdir).ok()?;
-                return resolve_common_dir(&canon_gitdir);
-            }
-            // Reparse point or unexpected type for .git: do not guess upward.
-            return None;
+// Escape literal lookalikes before replacing Windows separators. Split only
+// between whole escape sequences or Unicode scalars when reserving hash space.
+fn folder_name(path: &str, limit: usize) -> Result<String> {
+    let mut encoded = String::new();
+    let mut units = 0;
+    let mut cut = 0;
+    for ch in path.chars() {
+        let mut buf = [0; 4];
+        let token = match ch {
+            '%' => "%25",
+            '：' => "%EF%BC%9A",
+            '＼' => "%EF%BC%BC",
+            ':' => "：",
+            '\\' => "＼",
+            _ => ch.encode_utf8(&mut buf),
+        };
+        units += token.encode_utf16().count();
+        encoded.push_str(token);
+        if units + 65 <= limit {
+            cut = encoded.len();
         }
-        cur = dir.parent();
+        if units > limit {
+            if cut == 0 {
+                return Err(CuenibError::scope_denied("workspace storage path too long"));
+            }
+            encoded.truncate(cut);
+            encoded.push('~');
+            encoded.push_str(&sha256_hex(path.as_bytes()));
+            break;
+        }
     }
-    None
+    Ok(encoded)
 }
 
-fn resolve_common_dir(git_dir: &Path) -> Option<PathBuf> {
-    let commondir_file = git_dir.join("commondir");
-    if commondir_file.is_file()
-        && let Ok(text) = fs::read_to_string(&commondir_file)
+pub(crate) fn project_dir(root: &Path, path: &str, create: bool) -> Result<PathBuf> {
+    let projects = root.join("projects");
+    if !Path::new(path).is_absolute() || path.contains('/') || is_reparse_point(&projects) {
+        return Err(CuenibError::scope_denied("invalid project root"));
+    }
+    // Keep room for the extended path prefix, journals and the longest valid note.
+    let limit = 255.min(32767usize.saturating_sub(projects.as_os_str().len() + 512));
+    let dir = projects.join(folder_name(path, limit)?);
+    let marker = dir.join(".workspace.json");
+    let expected = serde_json::json!({"version":ROOT_VERSION, "path":path});
+    if create && !dir.exists() {
+        let _lock = ScopeLock::acquire(&projects)?;
+        if !dir.exists() {
+            // Publish the folder and its marker together so an overlapping read
+            // never observes an unverified, half-initialized workspace.
+            let staging = projects.join(format!(".new-{}", random_hex(16)?));
+            fs::create_dir(&staging)
+                .map_err(|_| CuenibError::io("cannot create workspace directory"))?;
+            exclusive_create_via_move(
+                &staging,
+                &staging.join(".workspace.json"),
+                expected.to_string().as_bytes(),
+            )?;
+            move_exclusive(&staging, &dir)?;
+        }
+    }
+    if is_reparse_point(&dir) || is_reparse_point(&marker) {
+        return Err(CuenibError::scope_denied(
+            "workspace links are not permitted",
+        ));
+    }
+    if dir.exists()
+        && fs::read(&marker)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .as_ref()
+            != Some(&expected)
     {
-        let rel = text.trim();
-        if !rel.is_empty() {
-            let p = PathBuf::from(rel);
-            let joined = if p.is_absolute() { p } else { git_dir.join(p) };
-            if let Ok(canon) = fs::canonicalize(&joined) {
-                return Some(strip_verbatim_prefix(&canon));
-            }
-            return None;
-        }
+        return Err(CuenibError::scope_denied(
+            "workspace identity missing or mismatched",
+        ));
     }
-    fs::canonicalize(git_dir)
-        .ok()
-        .map(|p| strip_verbatim_prefix(&p))
+    Ok(dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn folder_budget_counts_utf16_and_keeps_escape_sequences_intact() {
+        assert_eq!(
+            folder_name(r"C:\Programs\agy-memory", 255).unwrap(),
+            "C：＼Programs＼agy-memory"
+        );
+        let fit = format!("{}🦀", "x".repeat(253));
+        assert_eq!(folder_name(&fit, 255).unwrap(), fit);
+        let long = format!("{}：{}", "a".repeat(189), "b".repeat(70));
+        let short = folder_name(&long, 255).unwrap();
+        assert_eq!(short.split_once('~').unwrap().0, "a".repeat(189));
+        assert_ne!(short, folder_name(&(long + "c"), 255).unwrap());
+    }
 }

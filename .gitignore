@@ -21,3 +21,5 @@ desktop.ini
 .vscode/
 .idea/
 .codegraph/
+.agents/
+skills-lock.json

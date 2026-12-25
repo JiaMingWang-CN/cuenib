@@ -3,7 +3,7 @@ use std::fmt;
 
 pub const ROOT_MARKER_FILE: &str = "cuenib.root.json";
 pub const ROOT_FORMAT: &str = "cuenib";
-pub const ROOT_VERSION: u32 = 1;
+pub const ROOT_VERSION: u32 = 2;
 pub const CONVERSATION_META_KEY: &str = "antigravity.google/conversation_id";
 pub const BINDING_FIELD: &str = "_cuenibBinding";
 

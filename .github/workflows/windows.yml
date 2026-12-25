@@ -33,6 +33,11 @@ jobs:
             target/
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
 
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '26.13.0'
+
       - name: Format check
         run: cargo fmt --all -- --check
 
@@ -45,14 +50,24 @@ jobs:
       - name: Test
         run: cargo test --locked
 
+      - name: Debug build for DSH Node tests
+        run: cargo build --locked
+
       - name: Release build
         run: cargo build --release --locked
 
-      - name: Package verification (no-host checks)
+      - name: AGY package verification (no-host checks)
         shell: pwsh
         run: pwsh -File scripts/check-package.ps1
+
+      - name: DSH package verification (no-host checks)
+        shell: pwsh
+        run: pwsh -File scripts/check-dsh-package.ps1
+
+      - name: DSH adapter & package Node tests
+        run: node --test tests/dsh/*.test.mjs
 
       - name: Host checks notice
         shell: pwsh
         run: |
-          Write-Host "NOTE: AGY host checks (agy plugin validate --strict, real Desktop & CLI interactive acceptance) require a Windows host with AGY installed and are NOT marked as passed by CI."
+          Write-Host "NOTE: Real host checks (AGY Desktop & CLI interactive acceptance, DSH 0.4.0-alpha.1 Standard/Creation & CLI acceptance) require an isolated Windows account with AGY/DSH installed and are NOT marked as passed by CI."

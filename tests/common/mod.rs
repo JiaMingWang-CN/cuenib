@@ -43,6 +43,7 @@ struct McpProc {
 }
 
 impl Fixture {
+    #[allow(dead_code)]
     pub fn new(label: &str) -> Self {
         let base_dir = create_temp_dir(label);
         let home_dir = base_dir.join("home");
@@ -61,6 +62,7 @@ impl Fixture {
         }
     }
 
+    #[allow(dead_code)]
     pub fn root_dir(&self) -> PathBuf {
         self.home_dir.join(".gemini").join("cuenib")
     }

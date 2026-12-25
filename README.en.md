@@ -7,25 +7,30 @@
 
 [简体中文](README.md)
 
-Cuenib is a local long-term memory plugin for Antigravity Desktop and CLI on Windows. `v0.1.0` has passed 19 multi-process integration tests, hook latency benchmarks, `agy plugin validate --strict`, and live local acceptance on **AGY CLI 1.6.4** and **AGY Desktop 44.9.1** (including bidirectional sync, worktree sharing, cross-project isolation, manual-edit merge, soft trash/restore, permission-deny boundaries, and manual Desktop allow-once/deny approval prompts). Clean minimal Windows container checks without `VCRUNTIME140.dll` remain pending. See [docs/acceptance.md](docs/acceptance.md).
+Cuenib is a local long-term memory plugin for Antigravity (AGY) Desktop / CLI and DeepSeek Harness (DSH `0.4.0-alpha.1`) on Windows x64. [DSH testing](docs/validation/2026-12-25-dsh-windows.md) covered Desktop Standard with a live model and the real CLI with simulated model responses. Creation mode and two-way Desktop/CLI use remain unverified. [AGY live acceptance](docs/acceptance.md) covers v0.1.0.
+
+> **Upgrading from v0.1.0** — v0.2.0 uses storage format v2. Back up the full AGY store before upgrading. A v1 store triggers `ROOT_CONFLICT` and stays intact. There is no automatic migration. Keep using v0.1.0 to access v1 data, or close AGY and move the old store aside to start a fresh v2 store.
 
 The goal is to carry personal preferences, project conventions and verified lessons into new sessions so users can avoid repeating corrections. Each memory has a name, a summary and a Markdown body. The agent sees a bounded directory first (16 KiB paginated) and reads full bodies on demand.
 
 ## Entry points, tools, and storage
 
-- The host runs `cuenib hook` for `PreInvocation` and `PreToolUse`, and `cuenib mcp` for the MCP server. Both share the bundled `cuenib.exe` (no Node or Rust runtime required; target Windows systems need standard `VCRUNTIME140.dll`).
+- AGY runs `cuenib hook` for `PreInvocation` and `PreToolUse`, and `cuenib mcp` for the MCP server. Both share the bundled `cuenib.exe` (no Node or Rust runtime required; target Windows systems need standard `VCRUNTIME140.dll`).
 - Exposed MCP tools: `memory_list`, `memory_read`, `memory_write`, `memory_forget`, and `memory_restore`.
-- Desktop and CLI share `~/.gemini/cuenib/`:
+- AGY Desktop and CLI share `~/.gemini/cuenib/`:
   - `global/`: personal preferences
-  - `projects/<project-id>/`: project memories isolated by local Git common directory (or canonical non-git root)
+  - `projects/<project-id>/`: project memories isolated by canonical workspace path, including separate subdirectories and worktrees
   - Each scope has its own `.trash/` directory.
   - Cuenib never migrates or cleans up legacy memory stores; unknown non-empty roots or unsupported format versions return `ROOT_CONFLICT` without overwriting anything.
+- **DeepSeek Harness (DSH `0.4.0-alpha.1`) isolated store**:
+  - Delivered as a separate native Cordis Host bundle (`@local/cuenib`, built from `plugin/dsh/`) invoking the bundled `cuenib.exe dsh` over a short-lived private stdin/stdout pipe.
+  - Stored strictly under the current user's `~/.dsh/cuenib/` (ignoring `DSH_HOME`), completely isolated from AGY's `~/.gemini/cuenib/` across root markers, sessions, single-use tickets, locks, caches, and trash with no fallback or cross-store sharing.
+  - Project scopes follow canonical full Windows workspace paths (v2 rules); subdirectories, linked worktrees, and moved paths do not inherit the original project's memories.
 
 ## Installation (Windows x64)
 
-1. Download `cuenib-windows-x64.zip` and `cuenib-windows-x64.zip.sha256` from [GitHub Releases](https://github.com/JiaMingWang-CN/cuenib/releases) and verify the SHA-256 checksum.
-2. Extract the archive contents into `%USERPROFILE%\.gemini\config\plugins\cuenib\` (when upgrading while Desktop keeps `bin\cuenib.exe` locked, restart Desktop or rename the old executable first).
-3. Optionally verify with `agy plugin validate "$env:USERPROFILE\.gemini\config\plugins\cuenib" --strict`.
+1. **AGY plugin**: Download `cuenib-windows-x64.zip` and `cuenib-windows-x64.zip.sha256` from [GitHub Releases](https://github.com/JiaMingWang-CN/cuenib/releases), verify the SHA-256 checksum, and extract into `%USERPROFILE%\.gemini\config\plugins\cuenib\` (if Desktop keeps `bin\cuenib.exe` locked, restart Desktop or rename the old executable first). Optionally verify with `agy plugin validate "$env:USERPROFILE\.gemini\config\plugins\cuenib" --strict`.
+2. **DSH Host bundle** — Download `cuenib-dsh-windows-x64.zip` and its `.sha256` file from the same release. Verify the checksum, extract to a dedicated folder, add it through DSH Plugin Manager, then restart DSH.
 
 ## Building and verifying locally
 
@@ -34,11 +39,14 @@ cargo fmt --all -- --check
 cargo check --locked --all-targets
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
+cargo build --locked
 cargo build --release --locked
 pwsh -File scripts/check-package.ps1
+pwsh -File scripts/check-dsh-package.ps1
+node --test tests/dsh/*.test.mjs
 ```
 
-The packaging script produces `dist/plugin/`, `dist/cuenib-windows-x64.zip`, and its SHA-256 checksum, then runs dual-entry smoke tests in a temporary path containing spaces and Chinese characters (plus `agy plugin validate --strict` when `agy` is available). Upgrading or uninstalling the plugin directory leaves user memories under `~/.gemini/cuenib/` intact.
+The two packaging scripts produce mutually exclusive archives (`dist/cuenib-windows-x64.zip` and `dist/cuenib-dsh-windows-x64.zip`) with SHA-256 checksums, then run smoke tests in temporary paths containing spaces and Chinese characters (plus `agy plugin validate --strict` when `agy` is available). Disabling, upgrading, or uninstalling either plugin leaves `~/.gemini/cuenib/` and `~/.dsh/cuenib/` intact.
 
 ## Maintaining memories
 
@@ -47,6 +55,8 @@ The packaging script produces `dist/plugin/`, `dist/cuenib-windows-x64.zip`, and
 Direct Markdown edits are also supported. Check the name and summary when editing the body, and save before asking the agent to continue (the plugin flags `summaryStale` and requires re-reading and merging). The filename without `.md` identifies a memory within its scope. Renaming the file invalidates old references. Deleting a file directly bypasses the plugin’s trash.
 
 ## Trash, recovery, and permission limits
+
+In DSH CLI 0.4.0-alpha.1, `memory_write` succeeded without a prompt in `read-only` mode with either `ask` or `never`. Do not rely on this preset to prevent memory writes.
 
 - Regular forgetting (`memory_forget`, default `permanent=false`) moves the entry into the scope’s `.trash/` under a unique `trashId` (multiple deleted versions of the same ID coexist). Inspect them via `memory_list(trash=true)` / `memory_read(trash=true)` and pass the exact `trashId` to `memory_restore`.
 - **Tool-level permission limit**: Cuenib never emits `allow` or `force_ask` to override host policy. If the host grants permissions strictly by tool name (e.g., allowing `memory_forget` as a whole), it cannot prompt separately for `permanent=false` vs `permanent=true`. Plugin rules instruct the agent to pass `permanent=true` only when the user explicitly requests permanently deleting a specific entry.

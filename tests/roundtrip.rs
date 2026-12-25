@@ -50,7 +50,7 @@ fn desktop_to_cli_roundtrip_worktree_isolation_merge_trash_and_restore() {
         "memory_write",
         json!({
             "scope": "global",
-            "id": "lang-zh",
+            "id": "回复语言",
             "expectAbsent": true,
             "note": {
                 "name": "回复语言",
@@ -67,7 +67,7 @@ fn desktop_to_cli_roundtrip_worktree_isolation_merge_trash_and_restore() {
         "memory_write",
         json!({
             "scope": "project",
-            "id": "pkg-manager",
+            "id": "包管理器",
             "expectAbsent": true,
             "note": {
                 "name": "包管理器",
@@ -78,25 +78,33 @@ fn desktop_to_cli_roundtrip_worktree_isolation_merge_trash_and_restore() {
     );
     assert_ne!(proj_write["isError"], json!(true), "{proj_write}");
 
-    // 2. New CLI session in linked worktree subdirectory receives catalog and reads body
+    // 2. Linked worktree sees only global. CLI in the original folder also sees project memory.
     let wt_sub = wt_a.join("packages").join("web");
     fs::create_dir_all(&wt_sub).unwrap();
+    let wt_list = fx.call_bound(
+        "wt",
+        std::slice::from_ref(&wt_sub),
+        "memory_list",
+        json!({}),
+    );
+    assert_eq!(wt_list["items"].as_array().unwrap().len(), 1);
+    assert_eq!(wt_list["items"][0]["id"], "回复语言");
     let pre_inv = fx.hook(json!({
         "hookEventName": "PreInvocation",
         "conversationId": "cli-sess-2",
-        "workspacePaths": [wt_sub.to_string_lossy()],
+        "workspacePaths": [repo_a.to_string_lossy()],
         "invocationNum": 0
     }));
     let injected = pre_inv["injectSteps"][0]["systemMessage"]["systemMessage"]
         .as_str()
         .expect("CLI session should receive catalog");
-    assert!(injected.contains("pkg-manager") && injected.contains("lang-zh"));
+    assert!(injected.contains("包管理器") && injected.contains("回复语言"));
 
     let cli_read = fx.call_bound(
         "cli-sess-2",
-        std::slice::from_ref(&wt_sub),
+        std::slice::from_ref(&repo_a),
         "memory_read",
-        json!({ "scope": "project", "id": "pkg-manager" }),
+        json!({ "scope": "project", "id": "包管理器" }),
     );
     assert_ne!(cli_read["isError"], json!(true), "{cli_read}");
     assert!(cli_read["body"].as_str().unwrap().contains("pnpm install"));
@@ -114,14 +122,14 @@ fn desktop_to_cli_roundtrip_worktree_isolation_merge_trash_and_restore() {
         .iter()
         .map(|i| i["id"].as_str().unwrap())
         .collect();
-    assert!(ids_b.contains(&"lang-zh"));
-    assert!(!ids_b.contains(&"pkg-manager"));
+    assert!(ids_b.contains(&"回复语言"));
+    assert!(!ids_b.contains(&"包管理器"));
 
     let denied_old = fx.call_bound(
         "cli-sess-2",
         std::slice::from_ref(&repo_b),
         "memory_read",
-        json!({ "scope": "project", "id": "pkg-manager" }),
+        json!({ "scope": "project", "id": "包管理器" }),
     );
     assert_eq!(denied_old["isError"], json!(true));
     assert_eq!(denied_old["code"], "SCOPE_DENIED");
@@ -130,11 +138,13 @@ fn desktop_to_cli_roundtrip_worktree_isolation_merge_trash_and_restore() {
     let proj_id = cuenib::scope::resolve_project(std::slice::from_ref(&repo_a), None)
         .unwrap()
         .unwrap();
-    let file_path = fx
-        .root_dir()
-        .join("projects")
-        .join(&proj_id)
-        .join("pkg-manager.md");
+    let file_path = cuenib::catalog::scope_dir(
+        &fx.root_dir(),
+        Some(&proj_id),
+        cuenib::contracts::Scope::Project,
+    )
+    .unwrap()
+    .join("包管理器.md");
     fs::write(
         &file_path,
         "---\nname: \"包管理器\"\ndescription: \"项目 A 使用 pnpm\"\n---\n\n安装依赖请运行 pnpm install，脚本使用 pnpm dlx。\n",
@@ -150,7 +160,7 @@ fn desktop_to_cli_roundtrip_worktree_isolation_merge_trash_and_restore() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|i| i["id"] == "pkg-manager")
+        .find(|i| i["id"] == "包管理器")
         .unwrap();
     assert_eq!(item["summaryStale"], json!(true));
 
@@ -158,7 +168,7 @@ fn desktop_to_cli_roundtrip_worktree_isolation_merge_trash_and_restore() {
         "cli-sess-3",
         std::slice::from_ref(&repo_a),
         "memory_read",
-        json!({ "scope": "project", "id": "pkg-manager" }),
+        json!({ "scope": "project", "id": "包管理器" }),
     );
     let base = latest["revision"].as_str().unwrap().to_string();
     let merged = fx.call_bound(
@@ -167,7 +177,7 @@ fn desktop_to_cli_roundtrip_worktree_isolation_merge_trash_and_restore() {
         "memory_write",
         json!({
             "scope": "project",
-            "id": "pkg-manager",
+            "id": "包管理器",
             "base": base,
             "note": {
                 "name": "包管理器",
@@ -185,7 +195,7 @@ fn desktop_to_cli_roundtrip_worktree_isolation_merge_trash_and_restore() {
         "memory_forget",
         json!({
             "scope": "project",
-            "id": "pkg-manager",
+            "id": "包管理器",
             "base": merged_rev,
             "reason": "验收软遗忘"
         }),
@@ -213,7 +223,7 @@ fn desktop_to_cli_roundtrip_worktree_isolation_merge_trash_and_restore() {
         }),
     );
     assert_ne!(restored["isError"], json!(true), "{restored}");
-    assert_eq!(restored["id"], "pkg-manager");
+    assert_eq!(restored["id"], "包管理器");
 
     // 5. Simulate plugin install -> upgrade -> uninstall: user memory store stays intact
     let plugin_install = fx.base_dir.join("plugins").join("cuenib");
@@ -288,6 +298,62 @@ fn package_checker_fails_when_exe_or_rules_missing() {
         assert!(
             !status.success(),
             "check-package.ps1 must fail when {missing} is missing"
+        );
+    }
+}
+
+#[test]
+fn five_tools_keep_wire_contract() {
+    let mut fx = Fixture::new("wire-contract");
+    let list_resp = fx.list_tools();
+    let tools = list_resp["result"]["tools"]
+        .as_array()
+        .expect("tools/list array");
+    let names: Vec<&str> = tools
+        .iter()
+        .map(|t| t["name"].as_str().expect("tool name"))
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "memory_list",
+            "memory_read",
+            "memory_write",
+            "memory_forget",
+            "memory_restore",
+        ]
+    );
+    for tool in tools {
+        let props = tool["inputSchema"]["properties"]
+            .as_object()
+            .expect("properties object");
+        assert!(props.contains_key("_cuenibBinding"));
+        assert_eq!(tool["inputSchema"]["additionalProperties"], json!(false));
+    }
+    let list_description = tools[0]["description"].as_str().unwrap();
+    assert!(list_description.contains("{}"));
+    assert!(list_description.contains("Do not pass scope"));
+    assert!(tools[0]["inputSchema"]["properties"].get("scope").is_none());
+    let write_tool = tools
+        .iter()
+        .find(|t| t["name"] == "memory_write")
+        .expect("memory_write");
+    assert_eq!(
+        write_tool["inputSchema"]["required"],
+        json!(["scope", "id", "note"])
+    );
+
+    let page = fx.call("memory_list", json!({}));
+    assert_ne!(page["isError"], json!(true), "{page}");
+    assert_eq!(page["items"], json!([]));
+
+    // Ensure shared operations preserve pure business schema without _cuenibBinding
+    let pure = cuenib::operations::schemas();
+    for name in &names {
+        let props = pure[*name]["properties"].as_object().expect("pure props");
+        assert!(
+            !props.contains_key("_cuenibBinding"),
+            "operations::schemas must not expose _cuenibBinding on {name}"
         );
     }
 }

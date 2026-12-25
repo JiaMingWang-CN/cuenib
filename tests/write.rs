@@ -32,7 +32,7 @@ fn create_dedup_name_conflict_case_alias_and_sensitive_rejection() {
             "id": "pkg-mgr",
             "expectAbsent": true,
             "note": {
-                "name": "包管理器",
+                "name": "pkg-mgr",
                 "description": "默认使用 pnpm",
                 "body": "安装依赖请使用 pnpm install。"
             }
@@ -55,7 +55,7 @@ fn create_dedup_name_conflict_case_alias_and_sensitive_rejection() {
             "id": "Pkg-Mgr",
             "expectAbsent": true,
             "note": {
-                "name": "包管理器 别名",
+                "name": "Pkg-Mgr",
                 "description": "测试大小写冲突",
                 "body": "不同内容。"
             }
@@ -71,10 +71,10 @@ fn create_dedup_name_conflict_case_alias_and_sensitive_rejection() {
         "memory_write",
         json!({
             "scope": "global",
-            "id": "pkg-mgr-copy",
+            "id": "pkg-mgr",
             "expectAbsent": true,
             "note": {
-                "name": "包管理器",
+                "name": "pkg-mgr",
                 "description": "默认使用 pnpm",
                 "body": "安装依赖请使用 pnpm install。"
             }
@@ -84,12 +84,7 @@ fn create_dedup_name_conflict_case_alias_and_sensitive_rejection() {
     assert_eq!(dup["status"], "unchanged");
     assert_eq!(dup["id"], "pkg-mgr");
     assert!(dup["previousRevision"].is_null());
-    assert!(
-        !fx.root_dir()
-            .join("global")
-            .join("pkg-mgr-copy.md")
-            .exists()
-    );
+    assert_eq!(sha256_hex(&fs::read(&disk_path).unwrap()), rev1);
 
     // Normalized same name with different content returns NAME_CONFLICT
     let name_conf = fx.call_bound(
@@ -98,10 +93,10 @@ fn create_dedup_name_conflict_case_alias_and_sensitive_rejection() {
         "memory_write",
         json!({
             "scope": "global",
-            "id": "pkg-mgr-alt",
+            "id": "pkg-mgr",
             "expectAbsent": true,
             "note": {
-                "name": " 包管理器 ",
+                "name": "pkg-mgr",
                 "description": "不同摘要",
                 "body": "完全不同的内容。"
             }
@@ -120,7 +115,7 @@ fn create_dedup_name_conflict_case_alias_and_sensitive_rejection() {
             "id": "my-secret",
             "expectAbsent": true,
             "note": {
-                "name": "秘密",
+                "name": "my-secret",
                 "description": "私钥",
                 "body": "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----"
             }
@@ -148,7 +143,7 @@ fn update_requires_read_merges_manual_edit_and_rejects_stale_base() {
     let note_path = global_dir.join("pkg-mgr.md");
     fs::write(
         &note_path,
-        "---\nname: \"包管理器\"\ndescription: \"使用 pnpm\"\n---\n\n使用 pnpm install。\n",
+        "---\nname: \"pkg-mgr\"\ndescription: \"使用 pnpm\"\n---\n\n使用 pnpm install。\n",
     )
     .unwrap();
     let seed_rev = sha256_hex(&fs::read(&note_path).unwrap());
@@ -169,7 +164,7 @@ fn update_requires_read_merges_manual_edit_and_rejects_stale_base() {
             "id": "pkg-mgr",
             "base": seed_rev,
             "note": {
-                "name": "包管理器",
+                "name": "pkg-mgr",
                 "description": "使用 pnpm",
                 "body": "未读覆盖测试。"
             }
@@ -193,7 +188,7 @@ fn update_requires_read_merges_manual_edit_and_rejects_stale_base() {
     // Manual user edit adds `pnpm dlx`
     fs::write(
         &note_path,
-        "---\nname: \"包管理器\"\ndescription: \"使用 pnpm\"\n---\n\n使用 pnpm install 与 pnpm dlx。\n",
+        "---\nname: \"pkg-mgr\"\ndescription: \"使用 pnpm\"\n---\n\n使用 pnpm install 与 pnpm dlx。\n",
     )
     .unwrap();
 
@@ -207,7 +202,7 @@ fn update_requires_read_merges_manual_edit_and_rejects_stale_base() {
             "id": "pkg-mgr",
             "base": rev1,
             "note": {
-                "name": "包管理器",
+                "name": "pkg-mgr",
                 "description": "使用 pnpm",
                 "body": "旧版本覆盖。"
             }
@@ -234,7 +229,7 @@ fn update_requires_read_merges_manual_edit_and_rejects_stale_base() {
             "id": "pkg-mgr",
             "base": base,
             "note": {
-                "name": "包管理器",
+                "name": "pkg-mgr",
                 "description": "使用 pnpm install / dlx / exec",
                 "body": "使用 pnpm install、pnpm dlx 和 pnpm exec。"
             }
@@ -265,7 +260,7 @@ fn update_requires_read_merges_manual_edit_and_rejects_stale_base() {
             "id": "pkg-mgr",
             "base": base,
             "note": {
-                "name": "包管理器",
+                "name": "pkg-mgr",
                 "description": "竞争更新",
                 "body": "不应覆盖。"
             }
@@ -321,7 +316,7 @@ fn hardlink_rejected_and_post_close_tamper_returns_verify_failed_without_rollbac
     let orig = global_dir.join("hl-note.md");
     fs::write(
         &orig,
-        "---\nname: \"硬链接\"\ndescription: \"测试\"\n---\n\n原始内容。\n",
+        "---\nname: \"hl-note\"\ndescription: \"测试\"\n---\n\n原始内容。\n",
     )
     .unwrap();
     let read_hl = fx.call_bound(
@@ -344,9 +339,9 @@ fn hardlink_rejected_and_post_close_tamper_returns_verify_failed_without_rollbac
             "id": "hl-note",
             "base": hl_rev,
             "note": {
-                "name": "硬链接",
+                "name": "hl-note",
                 "description": "测试",
-                "body": "不应写入硬链接。"
+                "body": "不应写入hl-note。"
             }
         }),
     );
@@ -380,7 +375,7 @@ fn hardlink_rejected_and_post_close_tamper_returns_verify_failed_without_rollbac
         id: "hl-note".to_string(),
         expect_absent: false,
         base: Some(rec.entry.revision),
-        note: make_write_note("硬链接", "测试", "agent 新内容"),
+        note: make_write_note("hl-note", "测试", "agent 新内容"),
     };
     let verify_err = write_with_post_close_hook(&ctx, req, |p: &Path| {
         fs::write(p, b"user-external-edit-after-close").unwrap();

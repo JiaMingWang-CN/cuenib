@@ -28,8 +28,20 @@ if (-not $SkipCopy) {
     Remove-Item -LiteralPath $distDir -Recurse -Force
   }
   New-Item -ItemType Directory -Force -Path (Join-Path $distDir "bin") | Out-Null
-  Copy-Item -Path (Join-Path $pluginSrc "*") -Destination $distDir -Recurse -Force
+  foreach ($fileName in @("plugin.json", "hooks.json", "mcp_config.json")) {
+    Copy-Item -LiteralPath (Join-Path $pluginSrc $fileName) -Destination (Join-Path $distDir $fileName) -Force
+  }
+  foreach ($dirName in @("assets", "rules")) {
+    $srcDir = Join-Path $pluginSrc $dirName
+    if (Test-Path -LiteralPath $srcDir -PathType Container) {
+      Copy-Item -LiteralPath $srcDir -Destination (Join-Path $distDir $dirName) -Recurse -Force
+    }
+  }
   Copy-Item -LiteralPath $exeSource -Destination (Join-Path $distDir "bin\cuenib.exe") -Force
+}
+
+if (Test-Path -LiteralPath (Join-Path $distDir "dsh")) {
+  throw "AGY package must not include plugin/dsh subtree: $distDir\dsh"
 }
 
 Assert-FilePresent -Path (Join-Path $distDir "plugin.json") -Label "plugin manifest"

@@ -9,10 +9,44 @@ use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const BINDING_TTL_SECS: u64 = 120;
 const BINDING_CLEANUP_AGE_SECS: u64 = 600;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HostKind {
+    Agy,
+    Dsh,
+}
+
+static HOST_KIND: OnceLock<HostKind> = OnceLock::new();
+
+pub(crate) fn current_host() -> HostKind {
+    *HOST_KIND.get().unwrap_or(&HostKind::Agy)
+}
+
+/// Locks this process to the isolated DSH root (`~/.dsh/cuenib/`).
+/// Must be called before any storage I/O and cannot be changed once set.
+pub(crate) fn lock_dsh_host() -> Result<()> {
+    match HOST_KIND.get() {
+        Some(HostKind::Dsh) => Ok(()),
+        Some(HostKind::Agy) => Err(CuenibError::root_conflict(
+            "process host is already locked to AGY",
+        )),
+        None => {
+            let _ = HOST_KIND.set(HostKind::Dsh);
+            if current_host() == HostKind::Dsh {
+                Ok(())
+            } else {
+                Err(CuenibError::root_conflict(
+                    "failed to lock process host to DSH",
+                ))
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -42,12 +76,75 @@ pub fn home_dir() -> Result<PathBuf> {
 }
 
 pub fn cuenib_root() -> Result<PathBuf> {
-    Ok(home_dir()?.join(".gemini").join("cuenib"))
+    let home = home_dir()?;
+    Ok(match current_host() {
+        HostKind::Agy => home.join(".gemini").join("cuenib"),
+        HostKind::Dsh => home.join(".dsh").join("cuenib"),
+    })
+}
+
+fn other_host_root(home: &Path) -> PathBuf {
+    match current_host() {
+        HostKind::Agy => home.join(".dsh").join("cuenib"),
+        HostKind::Dsh => home.join(".gemini").join("cuenib"),
+    }
+}
+
+fn paths_overlap(a: &Path, b: &Path) -> bool {
+    let a_key = crate::scope::strip_verbatim_prefix(a)
+        .to_string_lossy()
+        .to_ascii_lowercase()
+        .trim_end_matches(['\\', '/'])
+        .to_string();
+    let b_key = crate::scope::strip_verbatim_prefix(b)
+        .to_string_lossy()
+        .to_ascii_lowercase()
+        .trim_end_matches(['\\', '/'])
+        .to_string();
+    a_key == b_key
+        || a_key.starts_with(&format!("{b_key}\\"))
+        || b_key.starts_with(&format!("{a_key}\\"))
 }
 
 pub fn ensure_root_initialized() -> Result<PathBuf> {
+    let home = home_dir()?;
     let root = cuenib_root()?;
     let marker_path = root.join(ROOT_MARKER_FILE);
+    let parent = root.parent();
+
+    if parent.is_some_and(crate::catalog::is_reparse_point)
+        || crate::catalog::is_reparse_point(&root)
+        || crate::catalog::is_reparse_point(&marker_path)
+    {
+        return Err(CuenibError::root_conflict(
+            "storage root, parent directory, or marker is a reparse point",
+        ));
+    }
+
+    let other_root = other_host_root(&home);
+    let resolved_root = if root.exists() {
+        fs::canonicalize(&root).ok()
+    } else if let Some(p) = parent
+        && p.exists()
+    {
+        fs::canonicalize(p)
+            .ok()
+            .and_then(|cp| root.file_name().map(|name| cp.join(name)))
+    } else {
+        None
+    };
+    let resolved_other = if other_root.exists() {
+        fs::canonicalize(&other_root).ok()
+    } else {
+        Some(other_root.clone())
+    };
+    if let (Some(rr), Some(ro)) = (resolved_root.as_deref(), resolved_other.as_deref())
+        && paths_overlap(rr, ro)
+    {
+        return Err(CuenibError::root_conflict(
+            "storage root overlaps with another host's memory root",
+        ));
+    }
 
     if marker_path.exists() {
         let bytes = fs::read(&marker_path)
@@ -81,8 +178,12 @@ pub fn ensure_root_initialized() -> Result<PathBuf> {
         .map_err(|_| CuenibError::io("failed to initialize cuenib global directory"))?;
     fs::create_dir_all(root.join("projects"))
         .map_err(|_| CuenibError::io("failed to initialize cuenib projects directory"))?;
-    fs::create_dir_all(root.join("runtime").join("bindings"))
-        .map_err(|_| CuenibError::io("failed to initialize runtime bindings directory"))?;
+    let runtime_sub = match current_host() {
+        HostKind::Agy => "bindings",
+        HostKind::Dsh => "dsh-tickets",
+    };
+    fs::create_dir_all(root.join("runtime").join(runtime_sub))
+        .map_err(|_| CuenibError::io("failed to initialize runtime credential directory"))?;
     fs::create_dir_all(root.join("runtime").join("sessions"))
         .map_err(|_| CuenibError::io("failed to initialize runtime sessions directory"))?;
 
@@ -348,13 +449,19 @@ pub fn bind(input: &Value) -> Result<Context> {
     })
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReadStamp {
+    pub revision: String,
+    pub instance: String,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionState {
     #[serde(default)]
     pub project: Option<String>,
     #[serde(default)]
-    pub last_read: BTreeMap<String, String>,
+    pub last_read: BTreeMap<String, ReadStamp>,
     #[serde(default)]
     pub delivered_digest: Option<String>,
     #[serde(default)]
@@ -363,6 +470,18 @@ pub struct SessionState {
     pub pending_delivery: bool,
     #[serde(default)]
     pub invalidated_project: Option<String>,
+    #[serde(default)]
+    pub pending_delivery_id: Option<String>,
+    #[serde(default)]
+    pub pending_message_id: Option<String>,
+    #[serde(default)]
+    pub pending_digest: Option<String>,
+    #[serde(default)]
+    pub pending_entries: BTreeMap<String, String>,
+    #[serde(default)]
+    pub pending_project: Option<String>,
+    #[serde(default)]
+    pub delivered_message_id: Option<String>,
 }
 
 pub fn session_state_path(root: &Path, session_id: &str) -> PathBuf {

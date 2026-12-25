@@ -1,6 +1,6 @@
-use crate::catalog;
-use crate::contracts::{CuenibError, MemoryRef, Result, Scope};
-use crate::host::bind;
+use crate::contracts::{BINDING_FIELD, CuenibError, Result};
+use crate::host::{bind, strip_internal_fields};
+use crate::operations;
 use rmcp::ErrorData as McpError;
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
@@ -17,162 +17,40 @@ use std::sync::Arc;
 pub struct CuenibServer;
 
 impl CuenibServer {
+    fn tool_schema_with_binding(all: &Value, name: &str) -> Map<String, Value> {
+        let mut schema = all
+            .get(name)
+            .and_then(Value::as_object)
+            .cloned()
+            .expect("missing canonical tool schema");
+        let props = schema
+            .entry("properties")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+            .expect("tool schema properties must be an object");
+        props.insert(
+            BINDING_FIELD.to_string(),
+            json!({
+                "type": "string",
+                "description": "Internal field injected by the Cuenib PreToolUse hook. Do not set manually."
+            }),
+        );
+        schema
+    }
+
     fn tool_definitions() -> Vec<Tool> {
-        let memory_list_schema = serde_json::from_value::<Map<String, Value>>(json!({
-            "type": "object",
-            "properties": {
-                "cursor": {
-                    "type": "string",
-                    "description": "Pagination cursor returned by a previous memory_list call."
-                },
-                "trash": {
-                    "type": "boolean",
-                    "description": "When true, list soft-deleted entries in the current scope trash."
-                },
-                "_cuenibBinding": {
-                    "type": "string",
-                    "description": "Internal field injected by the Cuenib PreToolUse hook. Do not set manually."
-                }
-            },
-            "additionalProperties": false
-        }))
-        .expect("valid memory_list schema");
-
-        let memory_read_schema = serde_json::from_value::<Map<String, Value>>(json!({
-            "type": "object",
-            "required": ["scope", "id"],
-            "properties": {
-                "scope": {
-                    "type": "string",
-                    "enum": ["global", "project"]
-                },
-                "id": {
-                    "type": "string",
-                    "description": "Memory ID (filename stem without .md), or trashId when trash=true."
-                },
-                "trash": {
-                    "type": "boolean",
-                    "description": "When true, read from the current scope trash."
-                },
-                "_cuenibBinding": {
-                    "type": "string",
-                    "description": "Internal field injected by the Cuenib PreToolUse hook. Do not set manually."
-                }
-            },
-            "additionalProperties": false
-        }))
-        .expect("valid memory_read schema");
-
-        let memory_write_schema = serde_json::from_value::<Map<String, Value>>(json!({
-            "type": "object",
-            "required": ["scope", "id", "note"],
-            "properties": {
-                "scope": {
-                    "type": "string",
-                    "enum": ["global", "project"]
-                },
-                "id": {
-                    "type": "string",
-                    "description": "Target memory ID (filename stem without .md)."
-                },
-                "expectAbsent": {
-                    "type": "boolean",
-                    "description": "Set true when creating a new memory entry."
-                },
-                "base": {
-                    "type": "string",
-                    "description": "Revision returned by memory_read in this session when updating."
-                },
-                "note": {
-                    "type": "object",
-                    "required": ["name", "description", "body"],
-                    "properties": {
-                        "name": { "type": "string" },
-                        "description": { "type": "string" },
-                        "body": { "type": "string" }
-                    },
-                    "additionalProperties": false
-                },
-                "_cuenibBinding": {
-                    "type": "string",
-                    "description": "Internal field injected by the Cuenib PreToolUse hook. Do not set manually."
-                }
-            },
-            "additionalProperties": false
-        }))
-        .expect("valid memory_write schema");
-
-        let memory_forget_schema = serde_json::from_value::<Map<String, Value>>(json!({
-            "type": "object",
-            "required": ["scope", "id", "base", "reason"],
-            "properties": {
-                "scope": {
-                    "type": "string",
-                    "enum": ["global", "project"]
-                },
-                "id": {
-                    "type": "string",
-                    "description": "Exact memory ID (or specific trashId when trash=true)."
-                },
-                "base": {
-                    "type": "string",
-                    "description": "Revision returned by memory_read in this session."
-                },
-                "reason": {
-                    "type": "string",
-                    "description": "Reason for forgetting or permanently deleting."
-                },
-                "permanent": {
-                    "type": "boolean",
-                    "description": "Default false (moves to recoverable trash). Set true only when explicitly requested."
-                },
-                "trash": {
-                    "type": "boolean",
-                    "description": "When true, target a specific entry inside the current scope trash."
-                },
-                "_cuenibBinding": {
-                    "type": "string",
-                    "description": "Internal field injected by the Cuenib PreToolUse hook. Do not set manually."
-                }
-            },
-            "additionalProperties": false
-        }))
-        .expect("valid memory_forget schema");
-
-        let memory_restore_schema = serde_json::from_value::<Map<String, Value>>(json!({
-            "type": "object",
-            "required": ["scope", "id", "base", "reason"],
-            "properties": {
-                "scope": {
-                    "type": "string",
-                    "enum": ["global", "project"]
-                },
-                "id": {
-                    "type": "string",
-                    "description": "Specific trashId returned by memory_list(trash=true)."
-                },
-                "base": {
-                    "type": "string",
-                    "description": "Revision returned by memory_read(trash=true) in this session."
-                },
-                "reason": {
-                    "type": "string",
-                    "description": "Reason for restoring this entry."
-                },
-                "_cuenibBinding": {
-                    "type": "string",
-                    "description": "Internal field injected by the Cuenib PreToolUse hook. Do not set manually."
-                }
-            },
-            "additionalProperties": false
-        }))
-        .expect("valid memory_restore schema");
+        let all_schemas = operations::schemas();
+        let memory_list_schema = Self::tool_schema_with_binding(&all_schemas, "memory_list");
+        let memory_read_schema = Self::tool_schema_with_binding(&all_schemas, "memory_read");
+        let memory_write_schema = Self::tool_schema_with_binding(&all_schemas, "memory_write");
+        let memory_forget_schema = Self::tool_schema_with_binding(&all_schemas, "memory_forget");
+        let memory_restore_schema = Self::tool_schema_with_binding(&all_schemas, "memory_restore");
 
         vec![
             Tool::new(
                 Cow::Borrowed("memory_list"),
                 Cow::Borrowed(
-                    "List bounded memory directory entries for the current project and global scopes without bodies.",
+                    "Call with {} to list active memory summaries and IDs across global and current project memory (when available). Do not pass scope or make separate calls per scope. Use trash=true for deleted entries and pass the returned next value as cursor to continue. Use memory_read for bodies.",
                 ),
                 Arc::new(memory_list_schema),
             ),
@@ -242,181 +120,10 @@ impl CuenibServer {
             ));
         }
 
-        match name {
-            "memory_list" => {
-                let trash = args.get("trash").and_then(|v| v.as_bool()).unwrap_or(false);
-                let cursor = args.get("cursor").and_then(|v| v.as_str());
-                match catalog::scan_with_diagnostics(&ctx, trash) {
-                    Ok(scan) => match crate::index::page(&scan.entries, cursor) {
-                        Ok(p) => Self::json_ok(json!({
-                            "items": p.items,
-                            "diagnostics": scan.diagnostics,
-                            "warn": p.warn,
-                            "remainingNames": p.remaining_names,
-                            "remainingDescriptions": p.remaining_descriptions,
-                            "next": p.next,
-                            "renderedBytes": p.rendered_bytes
-                        })),
-                        Err(err) => Self::json_err(&err),
-                    },
-                    Err(err) => Self::json_err(&err),
-                }
-            }
-            "memory_read" => {
-                let scope = match args.get("scope").and_then(|v| v.as_str()) {
-                    Some("global") => Scope::Global,
-                    Some("project") => Scope::Project,
-                    _ => {
-                        return Self::json_err(&CuenibError::invalid_input(
-                            "scope must be 'global' or 'project'",
-                        ));
-                    }
-                };
-                let Some(id) = args.get("id").and_then(|v| v.as_str()) else {
-                    return Self::json_err(&CuenibError::invalid_input("missing memory id"));
-                };
-                let trash = args.get("trash").and_then(|v| v.as_bool()).unwrap_or(false);
-                let item = MemoryRef {
-                    scope,
-                    id: id.to_string(),
-                };
-                match catalog::read_inner(&ctx, &item, trash) {
-                    Ok(record) => match serde_json::to_value(record) {
-                        Ok(val) => Self::json_ok(val),
-                        Err(_) => {
-                            Self::json_err(&CuenibError::io("failed to serialize memory record"))
-                        }
-                    },
-                    Err(err) => Self::json_err(&err),
-                }
-            }
-            "memory_write" => {
-                let scope = match args.get("scope").and_then(|v| v.as_str()) {
-                    Some("global") => Scope::Global,
-                    Some("project") => Scope::Project,
-                    _ => {
-                        return Self::json_err(&CuenibError::invalid_input(
-                            "scope must be 'global' or 'project'",
-                        ));
-                    }
-                };
-                let Some(id) = args.get("id").and_then(|v| v.as_str()) else {
-                    return Self::json_err(&CuenibError::invalid_input("missing memory id"));
-                };
-                let expect_absent = args
-                    .get("expectAbsent")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                let base = args
-                    .get("base")
-                    .and_then(|v| v.as_str())
-                    .map(ToOwned::to_owned);
-                let Some(note_val) = args.get("note") else {
-                    return Self::json_err(&CuenibError::invalid_input("missing note object"));
-                };
-                let note: crate::contracts::Note = match serde_json::from_value(note_val.clone()) {
-                    Ok(n) => n,
-                    Err(_) => {
-                        return Self::json_err(&CuenibError::invalid_input(
-                            "note must contain non-empty name, description, and body",
-                        ));
-                    }
-                };
-                let req = crate::contracts::Write {
-                    scope,
-                    id: id.to_string(),
-                    expect_absent,
-                    base,
-                    note,
-                };
-                match crate::store::write(&ctx, req) {
-                    Ok(res) => match serde_json::to_value(res) {
-                        Ok(val) => Self::json_ok(val),
-                        Err(_) => {
-                            Self::json_err(&CuenibError::io("failed to serialize write result"))
-                        }
-                    },
-                    Err(err) => Self::json_err(&err),
-                }
-            }
-            "memory_forget" => {
-                let scope = match args.get("scope").and_then(|v| v.as_str()) {
-                    Some("global") => Scope::Global,
-                    Some("project") => Scope::Project,
-                    _ => {
-                        return Self::json_err(&CuenibError::invalid_input(
-                            "scope must be 'global' or 'project'",
-                        ));
-                    }
-                };
-                let (Some(id), Some(base), Some(reason)) = (
-                    args.get("id").and_then(|v| v.as_str()),
-                    args.get("base").and_then(|v| v.as_str()),
-                    args.get("reason").and_then(|v| v.as_str()),
-                ) else {
-                    return Self::json_err(&CuenibError::invalid_input(
-                        "memory_forget requires scope, id, base, and reason",
-                    ));
-                };
-                let permanent = args
-                    .get("permanent")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                let trash = args.get("trash").and_then(|v| v.as_bool()).unwrap_or(false);
-                let req = crate::contracts::Forget {
-                    scope,
-                    id: id.to_string(),
-                    base: base.to_string(),
-                    reason: reason.to_string(),
-                    permanent,
-                    trash,
-                };
-                match crate::store::forget(&ctx, req) {
-                    Ok(res) => match serde_json::to_value(res) {
-                        Ok(val) => Self::json_ok(val),
-                        Err(_) => {
-                            Self::json_err(&CuenibError::io("failed to serialize forget result"))
-                        }
-                    },
-                    Err(err) => Self::json_err(&err),
-                }
-            }
-            "memory_restore" => {
-                let scope = match args.get("scope").and_then(|v| v.as_str()) {
-                    Some("global") => Scope::Global,
-                    Some("project") => Scope::Project,
-                    _ => {
-                        return Self::json_err(&CuenibError::invalid_input(
-                            "scope must be 'global' or 'project'",
-                        ));
-                    }
-                };
-                let (Some(id), Some(base), Some(reason)) = (
-                    args.get("id").and_then(|v| v.as_str()),
-                    args.get("base").and_then(|v| v.as_str()),
-                    args.get("reason").and_then(|v| v.as_str()),
-                ) else {
-                    return Self::json_err(&CuenibError::invalid_input(
-                        "memory_restore requires scope, id, base, and reason",
-                    ));
-                };
-                let req = crate::contracts::Restore {
-                    scope,
-                    id: id.to_string(),
-                    base: base.to_string(),
-                    reason: reason.to_string(),
-                };
-                match crate::store::restore(&ctx, req) {
-                    Ok(entry) => match serde_json::to_value(entry) {
-                        Ok(val) => Self::json_ok(val),
-                        Err(_) => {
-                            Self::json_err(&CuenibError::io("failed to serialize restored entry"))
-                        }
-                    },
-                    Err(err) => Self::json_err(&err),
-                }
-            }
-            _ => Self::json_err(&CuenibError::invalid_input("unknown tool")),
+        let clean_args = strip_internal_fields(&args);
+        match operations::execute(&ctx, name, &clean_args) {
+            Ok(val) => Self::json_ok(val),
+            Err(err) => Self::json_err(&err),
         }
     }
 }

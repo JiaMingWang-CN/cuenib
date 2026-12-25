@@ -69,11 +69,11 @@ $globalDir = Join-Path $homeDir ".gemini\cuenib\global"
 
 try {
   New-Item -ItemType Directory -Force -Path $homeDir, $wsDir, $globalDir | Out-Null
-  Set-Content -LiteralPath (Join-Path $homeDir ".gemini\cuenib\cuenib.root.json") -Value '{"format":"cuenib","version":1}' -Encoding utf8NoBOM
+  Set-Content -LiteralPath (Join-Path $homeDir ".gemini\cuenib\cuenib.root.json") -Value '{"format":"cuenib","version":2}' -Encoding utf8NoBOM
 
   for ($i = 1; $i -le 20; $i++) {
     $id = "sample-$('{0:D2}' -f $i)"
-    $body = "---`nname: `"Sample $i`"`ndescription: `"Synthetic convention $i for hook latency benchmarking.`"`n---`n`nDetail line $i.`n"
+    $body = "---`nname: `"$id`"`ndescription: `"Synthetic convention $i for hook latency benchmarking.`"`n---`n`nDetail line $i.`n"
     Set-Content -LiteralPath (Join-Path $globalDir "$id.md") -Value $body -Encoding utf8NoBOM
   }
 
@@ -117,7 +117,7 @@ try {
   $incBytes = @()
   $targetFile = Join-Path $globalDir "sample-01.md"
   for ($i = 0; $i -lt $Iterations; $i++) {
-    $body = "---`nname: `"Sample 1`"`ndescription: `"Updated convention rev $i.`"`n---`n`nDetail updated $i.`n"
+    $body = "---`nname: `"sample-01`"`ndescription: `"Updated convention rev $i.`"`n---`n`nDetail updated $i.`n"
     Set-Content -LiteralPath $targetFile -Value $body -Encoding utf8NoBOM
     $r = Invoke-HookOnce -Exe $exe -HomeDir $homeDir -WorkDir $wsDir -Payload $steadyPayload0
     $incMs += $r.Ms

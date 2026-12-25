@@ -1,0 +1,4 @@
+- insert:
+    - id: cuenib
+      name: '@local/cuenib'
+      config: {}

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Cuenib local memory",
+    "description": "Provides local Markdown long-term memory isolated by global and workspace path with bounded catalog delivery, version conflict protection, and recoverable trash under ~/.dsh/cuenib/."
+  }
+}

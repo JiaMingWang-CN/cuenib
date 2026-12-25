@@ -16,7 +16,7 @@ fn soft_forget_two_versions_distinct_trash_ids_restore_and_exists_conflict() {
         "memory_write",
         json!({
             "scope": "global",
-            "id": "conv",
+            "id": "约定",
             "expectAbsent": true,
             "note": {
                 "name": "约定",
@@ -34,7 +34,7 @@ fn soft_forget_two_versions_distinct_trash_ids_restore_and_exists_conflict() {
         "memory_forget",
         json!({
             "scope": "global",
-            "id": "conv",
+            "id": "约定",
             "base": rev1,
             "reason": "替换为新版本"
         }),
@@ -62,7 +62,7 @@ fn soft_forget_two_versions_distinct_trash_ids_restore_and_exists_conflict() {
         "memory_write",
         json!({
             "scope": "global",
-            "id": "conv",
+            "id": "约定",
             "expectAbsent": true,
             "note": {
                 "name": "约定",
@@ -80,7 +80,7 @@ fn soft_forget_two_versions_distinct_trash_ids_restore_and_exists_conflict() {
         "memory_forget",
         json!({
             "scope": "global",
-            "id": "conv",
+            "id": "约定",
             "base": rev2,
             "reason": "二次归档"
         }),
@@ -132,7 +132,7 @@ fn soft_forget_two_versions_distinct_trash_ids_restore_and_exists_conflict() {
         "memory_restore",
         json!({
             "scope": "global",
-            "id": "conv",
+            "id": "约定",
             "base": t1_rev,
             "reason": "错误猜测"
         }),
@@ -153,7 +153,7 @@ fn soft_forget_two_versions_distinct_trash_ids_restore_and_exists_conflict() {
         }),
     );
     assert_ne!(restored1["isError"], json!(true), "{restored1}");
-    assert_eq!(restored1["id"], "conv");
+    assert_eq!(restored1["id"], "约定");
 
     // Restoring v2 when active 'conv' exists returns EXISTS and preserves trash v2
     let exists_err = fx.call_bound(
@@ -206,7 +206,7 @@ fn permanent_delete_wildcards_empty_reason_merge_partial_and_host_policy() {
         "memory_forget",
         &json!({
             "scope": "global",
-            "id": "src-note",
+            "id": "来源",
             "base": "abc",
             "reason": "永久删除测试",
             "permanent": true
@@ -222,7 +222,7 @@ fn permanent_delete_wildcards_empty_reason_merge_partial_and_host_policy() {
         "memory_write",
         json!({
             "scope": "global",
-            "id": "src-note",
+            "id": "来源",
             "expectAbsent": true,
             "note": {
                 "name": "来源",
@@ -239,7 +239,7 @@ fn permanent_delete_wildcards_empty_reason_merge_partial_and_host_policy() {
         "memory_forget",
         json!({
             "scope": "global",
-            "id": "src-note",
+            "id": "来源",
             "base": src_rev,
             "reason": "   "
         }),
@@ -254,7 +254,7 @@ fn permanent_delete_wildcards_empty_reason_merge_partial_and_host_policy() {
         "memory_write",
         json!({
             "scope": "global",
-            "id": "dst-note",
+            "id": "目标",
             "expectAbsent": true,
             "note": {
                 "name": "目标",
@@ -263,7 +263,7 @@ fn permanent_delete_wildcards_empty_reason_merge_partial_and_host_policy() {
             }
         }),
     );
-    let src_path = fx.root_dir().join("global").join("src-note.md");
+    let src_path = fx.root_dir().join("global").join("来源.md");
     fs::write(
         &src_path,
         "---\nname: \"来源\"\ndescription: \"外部更新\"\n---\n\n来源新补充。\n",
@@ -275,7 +275,7 @@ fn permanent_delete_wildcards_empty_reason_merge_partial_and_host_policy() {
         "memory_forget",
         json!({
             "scope": "global",
-            "id": "src-note",
+            "id": "来源",
             "base": src_rev,
             "reason": "合并后软移除"
         }),
@@ -283,7 +283,7 @@ fn permanent_delete_wildcards_empty_reason_merge_partial_and_host_policy() {
     assert_eq!(conflict["isError"], json!(true));
     assert_eq!(conflict["code"], "CONFLICT");
     // Both target and updated source remain intact
-    assert!(fx.root_dir().join("global").join("dst-note.md").is_file());
+    assert!(fx.root_dir().join("global").join("目标.md").is_file());
     assert!(src_path.is_file());
 
     // Permanent delete of temp test file after reading latest
@@ -291,7 +291,7 @@ fn permanent_delete_wildcards_empty_reason_merge_partial_and_host_policy() {
         "sess-p",
         std::slice::from_ref(&ws),
         "memory_read",
-        json!({ "scope": "global", "id": "src-note" }),
+        json!({ "scope": "global", "id": "来源" }),
     );
     let latest_rev = latest_src["revision"].as_str().unwrap().to_string();
     let perm = fx.call_bound(
@@ -300,7 +300,7 @@ fn permanent_delete_wildcards_empty_reason_merge_partial_and_host_policy() {
         "memory_forget",
         json!({
             "scope": "global",
-            "id": "src-note",
+            "id": "来源",
             "base": latest_rev,
             "reason": "用户明确要求永久删除此测试条目",
             "permanent": true
@@ -315,7 +315,7 @@ fn permanent_delete_wildcards_empty_reason_merge_partial_and_host_policy() {
         "sess-p",
         std::slice::from_ref(&ws),
         "memory_read",
-        json!({ "scope": "global", "id": "dst-note" }),
+        json!({ "scope": "global", "id": "目标" }),
     );
     let dst_rev = dst_read["revision"].as_str().unwrap().to_string();
     let dst_soft = fx.call_bound(
@@ -324,7 +324,7 @@ fn permanent_delete_wildcards_empty_reason_merge_partial_and_host_policy() {
         "memory_forget",
         json!({
             "scope": "global",
-            "id": "dst-note",
+            "id": "目标",
             "base": dst_rev,
             "reason": "移入回收站后测试精确清除"
         }),

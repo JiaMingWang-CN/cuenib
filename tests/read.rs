@@ -73,8 +73,8 @@ fn git_worktree_subdir_clone_nested_and_ambiguity_scopes() {
     let id_nested = resolve_project(&[nested], None).unwrap().unwrap();
     let id_plain = resolve_project(&[plain], None).unwrap().unwrap();
 
-    assert_eq!(id_a, id_sub, "subdir must share repo project id");
-    assert_eq!(id_a, id_wt, "linked worktree must share repo project id");
+    assert_ne!(id_a, id_sub);
+    assert_ne!(id_a, id_wt);
     assert_ne!(id_a, id_b, "independent repos must isolate");
     assert_ne!(id_a, id_nested, "nested repo must isolate");
     assert_ne!(id_a, id_plain, "plain dir must isolate");
@@ -116,39 +116,22 @@ fn scope_isolation_switch_denies_old_project_and_root_conflict() {
     );
     assert_ne!(init_list["isError"], json!(true), "{init_list}");
 
-    let id_a = resolve_project(std::slice::from_ref(&repo_a), None)
-        .unwrap()
-        .unwrap();
-    let id_b = resolve_project(std::slice::from_ref(&repo_b), None)
-        .unwrap()
-        .unwrap();
-
-    let proj_a_dir = fx.root_dir().join("projects").join(&id_a);
-    let proj_b_dir = fx.root_dir().join("projects").join(&id_b);
-    let global_dir = fx.root_dir().join("global");
-
     write_memory(
-        &global_dir,
+        &fx.root_dir().join("global"),
         "中文偏好",
-        "回复语言",
+        "中文偏好",
         "使用简体中文回复",
         "所有项目默认使用简体中文。",
     );
-    write_memory(
-        &proj_a_dir,
-        "pkg-mgr",
-        "包管理器",
-        "项目 A 使用 pnpm",
-        "安装依赖请运行 pnpm install。",
-    );
-    write_memory(
-        &proj_b_dir,
-        "pkg-mgr-b",
-        "包管理器 B",
-        "项目 B 使用 npm",
-        "安装依赖请运行 npm ci。",
-    );
-
+    for (root, name, body) in [
+        (&repo_a, "pkg-mgr", "安装依赖请运行 pnpm install。"),
+        (&repo_b, "pkg-mgr-b", "安装依赖请运行 npm ci。"),
+    ] {
+        let result=fx.call_bound("setup",std::slice::from_ref(root),"memory_write",json!({
+            "scope":"project","id":name,"expectAbsent":true,"note":{"name":name,"description":"安装依赖","body":body}
+        }));
+        assert_eq!(result["status"], "created", "{result}");
+    }
     // Repo A sees global + A, not B
     let list_a = fx.call_bound(
         "sess-s",
@@ -225,18 +208,20 @@ fn root_conflict_rejects_unknown_dir_and_unknown_version() {
     );
 
     // 2. Unknown marker version must not be overwritten
-    let mut fx2 = Fixture::new("root-version");
-    fs::create_dir_all(fx2.root_dir()).unwrap();
-    let marker = json!({ "format": "cuenib", "version": 99 }).to_string();
-    fs::write(fx2.root_dir().join("cuenib.root.json"), &marker).unwrap();
+    for version in [1, 99] {
+        let mut fx2 = Fixture::new("root-version");
+        fs::create_dir_all(fx2.root_dir()).unwrap();
+        let marker = json!({ "format": "cuenib", "version": version }).to_string();
+        fs::write(fx2.root_dir().join("cuenib.root.json"), &marker).unwrap();
 
-    let res2 = fx2.call("memory_list", json!({}));
-    assert_eq!(res2["isError"], json!(true));
-    assert_eq!(res2["code"], "ROOT_CONFLICT");
-    assert_eq!(
-        fs::read_to_string(fx2.root_dir().join("cuenib.root.json")).unwrap(),
-        marker
-    );
+        let res2 = fx2.call("memory_list", json!({}));
+        assert_eq!(res2["isError"], json!(true));
+        assert_eq!(res2["code"], "ROOT_CONFLICT");
+        assert_eq!(
+            fs::read_to_string(fx2.root_dir().join("cuenib.root.json")).unwrap(),
+            marker
+        );
+    }
 }
 
 #[test]
@@ -256,7 +241,7 @@ fn rejects_special_paths_junctions_corrupt_and_sensitive_files() {
     write_memory(
         &global_dir,
         "valid-note",
-        "有效条目",
+        "valid-note",
         "简单描述",
         "正常正文。",
     );

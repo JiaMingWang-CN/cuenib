@@ -4,6 +4,7 @@ use crate::scope::strip_verbatim_prefix;
 use std::ffi::OsStr;
 use std::fs;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, GENERIC_READ, GENERIC_WRITE,
@@ -22,10 +23,75 @@ use windows_sys::Win32::System::IO::OVERLAPPED;
 const DELETE_ACCESS: u32 = 0x0001_0000;
 
 fn to_wide_null(path: &Path) -> Vec<u16> {
+    // Rust fs supports extended paths; direct Win32 calls need the prefix too.
+    let extended;
+    let path = if path.is_absolute() && !path.starts_with(r"\\?\") && path.as_os_str().len() >= 240
+    {
+        extended = fs::canonicalize(path.parent().unwrap_or(path))
+            .ok()
+            .and_then(|parent| path.file_name().map(|name| parent.join(name)));
+        extended.as_deref().unwrap_or(path)
+    } else {
+        path
+    };
     OsStr::new(path)
         .encode_wide()
         .chain(std::iter::once(0))
         .collect()
+}
+
+// Capture file identity from the same open handle as the bytes. A byte digest
+// alone cannot distinguish replacement with a newly created copy.
+fn file_info(handle: HANDLE) -> Result<BY_HANDLE_FILE_INFORMATION> {
+    unsafe {
+        let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
+        if GetFileInformationByHandle(handle, &mut info) == 0 {
+            return Err(CuenibError::unsafe_replace(
+                "failed to query file handle information",
+            ));
+        }
+        Ok(info)
+    }
+}
+
+fn instance(handle: HANDLE) -> Result<String> {
+    let info = file_info(handle)?;
+    Ok(format!(
+        "{:08x}{:08x}{:08x}{:08x}{:08x}",
+        info.dwVolumeSerialNumber,
+        info.nFileIndexHigh,
+        info.nFileIndexLow,
+        info.ftCreationTime.dwHighDateTime,
+        info.ftCreationTime.dwLowDateTime
+    ))
+}
+
+pub(crate) fn read_instance(path: &Path) -> Result<(Vec<u8>, String)> {
+    use std::io::Read;
+    let mut file = fs::File::open(path).map_err(|_| CuenibError::io("cannot open memory"))?;
+    let info = file_info(file.as_raw_handle())?;
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Err(CuenibError::scope_denied(
+            "reparse points cannot be read as memory files",
+        ));
+    }
+    if info.nNumberOfLinks > 1 {
+        return Err(CuenibError::unsafe_replace(
+            "hard-linked files cannot be read as memory files",
+        ));
+    }
+    let id = format!(
+        "{:08x}{:08x}{:08x}{:08x}{:08x}",
+        info.dwVolumeSerialNumber,
+        info.nFileIndexHigh,
+        info.nFileIndexLow,
+        info.ftCreationTime.dwHighDateTime,
+        info.ftCreationTime.dwLowDateTime
+    );
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|_| CuenibError::io("cannot read memory"))?;
+    Ok((bytes, id))
 }
 
 pub struct GuardedHandle {
@@ -35,6 +101,10 @@ pub struct GuardedHandle {
 impl GuardedHandle {
     pub fn as_raw(&self) -> HANDLE {
         self.handle
+    }
+
+    pub(crate) fn instance(&self) -> Result<String> {
+        instance(self.handle)
     }
 
     pub fn read_all(&self) -> Result<Vec<u8>> {
@@ -99,6 +169,39 @@ impl GuardedHandle {
         }
     }
 
+    // Rename the exact file we validated, keeping writers excluded until the
+    // new contents are flushed. Zero initialization leaves ReplaceIfExists off.
+    fn rename_exclusive(&self, dest: &Path) -> Result<()> {
+        use windows_sys::Win32::Storage::FileSystem::{FILE_RENAME_INFO, FileRenameInfo};
+        let wide = to_wide_null(dest);
+        let bytes = (wide.len() - 1) * size_of::<u16>();
+        let size = size_of::<FILE_RENAME_INFO>() + bytes;
+        let mut buf = vec![0usize; size.div_ceil(size_of::<usize>())];
+        let info = buf.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+        // SAFETY: usize provides pointer alignment on Windows. The allocation
+        // includes the trailing UTF-16 array plus its terminating zero.
+        unsafe {
+            (*info).FileNameLength = bytes as u32;
+            std::ptr::copy_nonoverlapping(
+                wide.as_ptr(),
+                std::ptr::addr_of_mut!((*info).FileName).cast::<u16>(),
+                wide.len(),
+            );
+            if SetFileInformationByHandle(self.handle, FileRenameInfo, info.cast(), size as u32)
+                == 0
+            {
+                let code = GetLastError();
+                if code == ERROR_ALREADY_EXISTS || code == ERROR_FILE_EXISTS {
+                    return Err(CuenibError::exists("rename target already exists"));
+                }
+                return Err(CuenibError::unsafe_replace(format!(
+                    "exclusive rename failed (win32 {code})"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     pub fn mark_delete(&self) -> Result<()> {
         unsafe {
             let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
@@ -138,6 +241,11 @@ impl ScopeLock {
         fs::create_dir_all(scope_dir)
             .map_err(|_| CuenibError::io("failed to create scope directory for locking"))?;
         let lock_path = scope_dir.join(".lock");
+        if crate::catalog::is_reparse_point(scope_dir)
+            || crate::catalog::is_reparse_point(&lock_path)
+        {
+            return Err(CuenibError::scope_denied("cannot lock a linked scope"));
+        }
         let wide = to_wide_null(&lock_path);
         unsafe {
             let handle = CreateFileW(
@@ -180,14 +288,74 @@ impl Drop for ScopeLock {
     }
 }
 
-fn validate_handle_safety(dir: &Path, handle: HANDLE) -> Result<()> {
-    unsafe {
-        let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
-        if GetFileInformationByHandle(handle, &mut info) == 0 {
-            return Err(CuenibError::unsafe_replace(
-                "failed to query file handle information",
+/// Cross-process exclusive lock for per-session state updates.
+/// Lock ordering rule: always acquire `SessionLock` BEFORE `ScopeLock`.
+pub(crate) struct SessionLock {
+    handle: HANDLE,
+}
+
+impl SessionLock {
+    pub(crate) fn acquire(root: &Path, session_id: &str) -> Result<Self> {
+        let sessions_dir = root.join("runtime").join("sessions");
+        if crate::catalog::is_reparse_point(&sessions_dir) {
+            return Err(CuenibError::root_conflict(
+                "sessions runtime directory is a reparse point",
             ));
         }
+        fs::create_dir_all(&sessions_dir)
+            .map_err(|_| CuenibError::io("failed to create sessions directory for locking"))?;
+        let key = sha256_hex(session_id.as_bytes());
+        let lock_path = sessions_dir.join(format!("{}.lock", &key[..32]));
+        if crate::catalog::is_reparse_point(&lock_path) {
+            return Err(CuenibError::scope_denied(
+                "cannot lock a linked session lock file",
+            ));
+        }
+        let wide = to_wide_null(&lock_path);
+        unsafe {
+            let handle = CreateFileW(
+                wide.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null(),
+                OPEN_ALWAYS,
+                FILE_ATTRIBUTE_NORMAL,
+                std::ptr::null_mut(),
+            );
+            if handle == INVALID_HANDLE_VALUE {
+                return Err(CuenibError::io("failed to open session lock file"));
+            }
+            let mut overlapped: OVERLAPPED = std::mem::zeroed();
+            let ok = LockFileEx(
+                handle,
+                LOCKFILE_EXCLUSIVE_LOCK,
+                0,
+                u32::MAX,
+                u32::MAX,
+                &mut overlapped,
+            );
+            if ok == 0 {
+                CloseHandle(handle);
+                return Err(CuenibError::io("failed to acquire session lock"));
+            }
+            Ok(Self { handle })
+        }
+    }
+}
+
+impl Drop for SessionLock {
+    fn drop(&mut self) {
+        unsafe {
+            let mut overlapped: OVERLAPPED = std::mem::zeroed();
+            let _ = UnlockFileEx(self.handle, 0, u32::MAX, u32::MAX, &mut overlapped);
+            let _ = CloseHandle(self.handle);
+        }
+    }
+}
+
+fn validate_handle_safety(dir: &Path, handle: HANDLE) -> Result<()> {
+    unsafe {
+        let info = file_info(handle)?;
         if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
             return Err(CuenibError::unsafe_replace(
                 "reparse points cannot be modified",
@@ -199,7 +367,7 @@ fn validate_handle_safety(dir: &Path, handle: HANDLE) -> Result<()> {
             ));
         }
 
-        let mut buf = vec![0u16; 1024];
+        let mut buf = vec![0u16; dir.as_os_str().len() + 512];
         let len =
             GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, VOLUME_NAME_DOS);
         if len == 0 || (len as usize) >= buf.len() {
@@ -263,6 +431,10 @@ pub fn open_guarded_rw(dir: &Path, path: &Path) -> Result<GuardedHandle> {
     open_guarded_with_access(dir, path, GENERIC_READ | GENERIC_WRITE)
 }
 
+pub(crate) fn open_guarded_rename(dir: &Path, path: &Path) -> Result<GuardedHandle> {
+    open_guarded_with_access(dir, path, GENERIC_READ | GENERIC_WRITE | DELETE_ACCESS)
+}
+
 pub fn open_guarded_delete(dir: &Path, path: &Path) -> Result<GuardedHandle> {
     open_guarded_with_access(dir, path, GENERIC_READ | DELETE_ACCESS)
 }
@@ -290,12 +462,19 @@ pub fn exclusive_create_via_move(dir: &Path, target: &Path, bytes: &[u8]) -> Res
     let tmp = dir.join(format!("{file_name}.tx-{nonce}.tmp"));
     write_and_fsync(&tmp, bytes)?;
 
-    let src_w = to_wide_null(&tmp);
+    let result = move_exclusive(&tmp, target);
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
+}
+
+pub(crate) fn move_exclusive(source: &Path, target: &Path) -> Result<()> {
+    let src_w = to_wide_null(source);
     let dst_w = to_wide_null(target);
     let ok = unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), 0) };
     if ok == 0 {
         let code = unsafe { GetLastError() };
-        let _ = fs::remove_file(&tmp);
         if code == ERROR_ALREADY_EXISTS || code == ERROR_FILE_EXISTS {
             return Err(CuenibError::exists("memory entry already exists"));
         }
@@ -316,6 +495,7 @@ pub fn guarded_update_with_journal<F>(
     dir: &Path,
     target: &Path,
     guarded: GuardedHandle,
+    rename: bool,
     original_bytes: &[u8],
     new_bytes: &[u8],
     post_close_hook: F,
@@ -328,12 +508,24 @@ where
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("memory.md");
-    let bak_path = dir.join(format!("{file_name}.tx-{nonce}.bak"));
-    let new_path = dir.join(format!("{file_name}.tx-{nonce}.new"));
+    // A rename journal must never be replayed as an ordinary update: the
+    // old name may still exist, or another writer may own the destination.
+    let prefix = if rename {
+        format!(".rename-{nonce}-{file_name}")
+    } else {
+        format!("{file_name}.tx-{nonce}")
+    };
+    let bak_path = dir.join(format!("{prefix}.bak"));
+    let new_path = dir.join(format!("{prefix}.new"));
 
     write_and_fsync(&bak_path, original_bytes)?;
     write_and_fsync(&new_path, new_bytes)?;
 
+    if rename && let Err(err) = guarded.rename_exclusive(target) {
+        let _ = fs::remove_file(&bak_path);
+        let _ = fs::remove_file(&new_path);
+        return Err(err);
+    }
     let expected_hash = sha256_hex(new_bytes);
     // On error, journal files remain intact so recovery can inspect or restore.
     guarded.replace_contents(new_bytes)?;

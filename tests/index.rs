@@ -54,6 +54,38 @@ fn page_respects_16kib_cap_warn_threshold_and_stale_cursor() {
     assert_eq!(at13108.rendered_bytes, 13108);
     assert!(!at13107.warn && at13108.warn);
 
+    // 1b. Exact 16 KiB boundary: 16383, 16384 fit on one page; 16385 paginates
+    let mut cap_entries = vec![
+        make_entry("cap-0", "名称零", "描述零"),
+        make_entry("cap-1", "名称一", "a"),
+    ];
+    let p_init = page(&cap_entries, None).unwrap();
+    let mut cap_len = 16383usize - p_init.rendered_bytes + 1;
+    let at16383 = loop {
+        cap_entries[1].description = "a".repeat(cap_len);
+        let p = page(&cap_entries, None).unwrap();
+        if p.rendered_bytes == 16383 && p.next.is_none() {
+            break p;
+        }
+        if p.next.is_some() || p.rendered_bytes > 16383 {
+            cap_len = cap_len.saturating_sub(1);
+        } else {
+            cap_len += 16383 - p.rendered_bytes;
+        }
+    };
+    assert_eq!(at16383.rendered_bytes, 16383);
+    assert!(at16383.next.is_none());
+
+    cap_entries[1].description.push('b');
+    let at16384 = page(&cap_entries, None).unwrap();
+    assert_eq!(at16384.rendered_bytes, 16384);
+    assert!(at16384.next.is_none());
+
+    cap_entries[1].description.push('c');
+    let over16384 = page(&cap_entries, None).unwrap();
+    assert!(over16384.next.is_some());
+    assert!(over16384.rendered_bytes <= MAX_INDEX_BYTES);
+
     // 2. Heavy escaping (quotes, backslashes, newlines, CJK) stays <= 16384 and paginates completely
     let mut escaped_entries = Vec::new();
     for i in 0..120 {
@@ -199,8 +231,8 @@ fn pre_invocation_lifecycle_dedup_switch_recovery_and_summary_stale() {
         json!({}),
     );
     let global_dir = fx.root_dir().join("global");
-    write_memory(&global_dir, "note-a", "条目 A", "摘要 A", "正文 A 初始");
-    write_memory(&global_dir, "note-b", "条目 B", "摘要 B", "正文 B 初始");
+    write_memory(&global_dir, "note-a", "note-a", "摘要 A", "正文 A 初始");
+    write_memory(&global_dir, "note-b", "note-b", "摘要 B", "正文 B 初始");
 
     // 0 -> injects initial catalog
     let h0 = fx.hook(json!({
@@ -257,8 +289,8 @@ fn pre_invocation_lifecycle_dedup_switch_recovery_and_summary_stale() {
         json!({ "scope": "global", "id": "note-b" }),
     );
 
-    write_memory(&global_dir, "note-a", "条目 A", "摘要 A", "正文 A 已修改");
-    write_memory(&global_dir, "note-b", "条目 B", "摘要 B", "正文 B 已修改");
+    write_memory(&global_dir, "note-a", "note-a", "摘要 A", "正文 A 已修改");
+    write_memory(&global_dir, "note-b", "note-b", "摘要 B", "正文 B 已修改");
 
     let _ = fx.call_bound(
         "sess-l",

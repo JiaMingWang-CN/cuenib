@@ -231,3 +231,35 @@ fn wrapped_call_mcp_tool_binding_and_no_decision_override() {
     );
     assert!(prefixed_ns.get("decision").is_none());
 }
+
+#[test]
+fn agy_still_requires_binding() {
+    let mut fx = Fixture::new("agy-binding-gate");
+    let ws = vec![fx.workspace_dir.clone()];
+
+    let err = fx.call_raw(Some("sess-gate"), "memory_list", json!({}));
+    assert_eq!(err["isError"], json!(true));
+    assert_eq!(err["code"], "UNTRUSTED");
+
+    let hook_out = fx.pre_tool_use("sess-gate", &ws, "memory_list", &json!({}));
+    let token = hook_out["overwrite"]["_cuenibBinding"]
+        .as_str()
+        .expect("binding token")
+        .to_string();
+
+    let first = fx.call_raw(
+        Some("sess-gate"),
+        "memory_list",
+        json!({ "_cuenibBinding": token }),
+    );
+    assert_ne!(first["isError"], json!(true), "first call failed: {first}");
+    assert_eq!(first["items"], json!([]));
+
+    let replay = fx.call_raw(
+        Some("sess-gate"),
+        "memory_list",
+        json!({ "_cuenibBinding": token }),
+    );
+    assert_eq!(replay["isError"], json!(true));
+    assert_eq!(replay["code"], "UNTRUSTED");
+}
