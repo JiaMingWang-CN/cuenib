@@ -186,6 +186,16 @@ fn resolve_payload_project(payload: &Value) -> Result<Option<String>> {
     }
 }
 
+fn io_unavailable_notice(message: &str) -> Value {
+    json!({
+        "injectSteps": [{
+            "systemMessage": {
+                "systemMessage": format!("Cuenib 记忆目录暂不可用（IO_ERROR）：{message}")
+            }
+        }]
+    })
+}
+
 fn handle_pre_invocation(payload: &Value) -> Result<(Value, Option<(String, PendingDelivery)>)> {
     let session_id = payload
         .get("conversationId")
@@ -209,6 +219,9 @@ fn handle_pre_invocation(payload: &Value) -> Result<(Value, Option<(String, Pend
                 None,
             ));
         }
+        if err.code == "IO_ERROR" {
+            return Ok((io_unavailable_notice(&err.message), None));
+        }
         return Err(err);
     }
 
@@ -217,12 +230,18 @@ fn handle_pre_invocation(payload: &Value) -> Result<(Value, Option<(String, Pend
         session: session_id.to_string(),
         project,
     };
-    let scan = crate::catalog::scan_with_diagnostics(&ctx, false)?;
+    let scan = match crate::catalog::scan_with_diagnostics(&ctx, false) {
+        Ok(scan) => scan,
+        Err(err) if err.code == "IO_ERROR" => {
+            return Ok((io_unavailable_notice(&err.message), None));
+        }
+        Err(err) => return Err(err),
+    };
     let invocation_num = payload.get("invocationNum").and_then(|v| v.as_u64());
     let initial_num_steps = payload.get("initialNumSteps").and_then(|v| v.as_u64());
     let last_user_input = payload.get("lastUserInput").and_then(Value::as_str);
     let is_subagent = is_subagent_payload(payload);
-    let outcome = crate::session::plan_agy_delivery(
+    let outcome = match crate::session::plan_agy_delivery(
         &ctx,
         &scan.entries,
         invocation_num,
@@ -230,7 +249,13 @@ fn handle_pre_invocation(payload: &Value) -> Result<(Value, Option<(String, Pend
         scan.diagnostics.len(),
         last_user_input,
         is_subagent,
-    )?;
+    ) {
+        Ok(outcome) => outcome,
+        Err(err) if err.code == "IO_ERROR" => {
+            return Ok((io_unavailable_notice(&err.message), None));
+        }
+        Err(err) => return Err(err),
+    };
 
     match outcome.message {
         Some(msg) => Ok((

@@ -1023,3 +1023,53 @@ test('dsh_partial_correction_preserves_other_conventions_and_rules_stay_isolated
     await host.close();
   }
 });
+
+test('dsh_plan_io_error_injects_notice_without_blocking_next_catalog', async () => {
+  let failNextPlan = false;
+  const host = await openHost({
+    exchangeWrapper: (req, signal, run) => {
+      if (req.op === 'plan' && failNextPlan) {
+        failNextPlan = false;
+        const err = new Error('session lock timed out; no changes were committed');
+        err.code = 'IO_ERROR';
+        return Promise.reject(err);
+      }
+      return run(req, signal);
+    },
+  });
+  try {
+    host.initRoot();
+    host.seedNote(path.join(host.root, 'global'), '稳态项', '摘要', '正文哨兵');
+    const session = host.createSession('sess-io-notice', null);
+    const agent = { id: session.id, session };
+    const userMsg = {
+      id: 'u-1',
+      role: 'user',
+      content: [{ type: 'text', text: 'hi' }],
+      source: { kind: 'user' },
+    };
+
+    failNextPlan = true;
+    const step1 = await host.runPreStep(
+      { agent, messages: [userMsg], step: 1, signal: new AbortController().signal },
+      async () => ({ kind: 'proceed', messages: [userMsg] }),
+    );
+    assert.equal(step1.messages.length, 2);
+    const noticeMsg = step1.messages[1];
+    assert.equal(noticeMsg.source.form, 'notice');
+    assert.match(noticeMsg.content[0].text, /Cuenib 记忆目录暂不可用（IO_ERROR）/);
+    assert.equal(noticeMsg.content[0].text.includes('"items":'), false);
+    // Even after committing the notice message, next step must still deliver real catalog.
+    session.commitUserMessage(noticeMsg);
+
+    const step2 = await host.runPreStep(
+      { agent, messages: [userMsg], step: 1, signal: new AbortController().signal },
+      async () => ({ kind: 'proceed', messages: [userMsg] }),
+    );
+    assert.equal(step2.messages.length, 2);
+    assert.equal(step2.messages[1].source.form, 'catalog');
+    assert.match(step2.messages[1].content[0].text, /稳态项/);
+  } finally {
+    await host.close();
+  }
+});

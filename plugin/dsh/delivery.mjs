@@ -340,21 +340,25 @@ function hasVisibleCatalogOnSurface(session) {
   }
   for (const seq of session.surface.nodes) {
     const ev = eventAt(seq);
-    if (ev?.type === 'user/message' && ev.data?.source?.kind === CATALOG_SOURCE_KIND) {
+    if (
+      ev?.type === 'user/message' &&
+      ev.data?.source?.kind === CATALOG_SOURCE_KIND &&
+      ev.data?.source?.form !== 'notice'
+    ) {
       return true;
     }
   }
   return false;
 }
 
-function createCatalogMessage(messageId, text) {
+function createCatalogMessage(messageId, text, form = 'catalog') {
   return Object.freeze({
     id: messageId,
     role: 'user',
     content: Object.freeze([Object.freeze({ type: 'text', text: wrapSystemReminder(text) })]),
     source: Object.freeze({
       kind: CATALOG_SOURCE_KIND,
-      form: 'catalog',
+      form,
     }),
   });
 }
@@ -752,7 +756,7 @@ export function registerDelivery(ctx, { tracker, exchange, listTool }) {
         } catch (err) {
           // Directory faults must never block ordinary conversation.
           const notice = `Cuenib 记忆目录暂不可用（${err?.code ?? 'IO_ERROR'}）：${err?.message ?? 'unknown error'}`;
-          const catalogMsg = createCatalogMessage(messageId, notice);
+          const catalogMsg = createCatalogMessage(messageId, notice, 'notice');
           return { ...decision, messages: [...baseMessages, catalogMsg] };
         }
 

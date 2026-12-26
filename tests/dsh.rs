@@ -756,3 +756,47 @@ fn dsh_busy_scope_never_commits() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn dsh_late_confirm_cannot_replace_newer_delivery() {
+    let base = common::create_temp_dir("dsh-late-confirm");
+    let home = base.join("home");
+    let dsh_root = home.join(".dsh").join("cuenib");
+    init_dsh_root(&dsh_root);
+    write_note(&dsh_root.join("global"), "项1", "摘要1", "正文1");
+    let scope = json!({ "session": "s-late", "cwd": null, "epoch": "header" });
+
+    let p1 = dsh_call(
+        &home,
+        None,
+        &json!({ "v": 1, "op": "plan", "scope": scope, "messageId": "m-1", "force": false }),
+    );
+    let d1 = p1["value"]["deliveryId"].as_str().unwrap().to_string();
+
+    write_note(&dsh_root.join("global"), "项2", "摘要2", "正文2");
+    let p2 = dsh_call(
+        &home,
+        None,
+        &json!({ "v": 1, "op": "plan", "scope": scope, "messageId": "m-2", "force": false }),
+    );
+    let d2 = p2["value"]["deliveryId"].as_str().unwrap().to_string();
+    assert_ne!(d1, d2);
+
+    // Late confirm for batch 1 must be rejected.
+    let c1 = dsh_call(
+        &home,
+        None,
+        &json!({ "v": 1, "op": "confirm", "scope": scope, "messageId": "m-1", "deliveryId": d1 }),
+    );
+    assert_eq!(c1["value"]["accepted"], json!(false), "{c1}");
+
+    // Confirming batch 2 succeeds.
+    let c2 = dsh_call(
+        &home,
+        None,
+        &json!({ "v": 1, "op": "confirm", "scope": scope, "messageId": "m-2", "deliveryId": d2 }),
+    );
+    assert_eq!(c2["value"]["accepted"], json!(true), "{c2}");
+
+    let _ = fs::remove_dir_all(&base);
+}

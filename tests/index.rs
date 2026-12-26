@@ -1299,3 +1299,191 @@ fn agy_clause_scoped_suppression_blocks_negated_saves_without_blocking_correctio
         json!({})
     );
 }
+
+#[test]
+fn busy_plan_preserves_delivery() {
+    let mut fx = Fixture::new("busy-plan");
+    let ws = fx.base_dir.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    let _ = fx.call_bound("s-bp", std::slice::from_ref(&ws), "memory_list", json!({}));
+    let global_dir = fx.root_dir().join("global");
+    write_memory(&global_dir, "keep-me", "keep-me", "原始摘要", "原始正文");
+
+    // 1. Confirm a non-empty catalog first.
+    let first = pre_inv(&fx, "s-bp", &ws, 0, 1, Some("hi"));
+    let first_msg = injected_text(&first).expect("initial catalog");
+    assert!(first_msg.contains("keep-me"), "{first_msg}");
+
+    let state_path = cuenib::host::session_state_path(&fx.root_dir(), "s-bp");
+    let before: serde_json::Value =
+        serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    assert!(before["deliveredDigest"].is_string());
+
+    // 2. Add a new note so the next PreInvocation must acquire SessionLock to plan.
+    write_memory(
+        &global_dir,
+        "added-later",
+        "added-later",
+        "新摘要",
+        "新正文",
+    );
+
+    let key = cuenib::host::sha256_hex("s-bp".as_bytes());
+    let lock_path = fx
+        .root_dir()
+        .join("runtime")
+        .join("sessions")
+        .join(format!("{}.lock", &key[..32]));
+    let lock = common::TestFileLock::acquire_exclusive(&lock_path);
+
+    let (out_opt, elapsed) = common::run_exe_with_timeout(
+        &["hook"],
+        &fx.home_dir,
+        None,
+        &json!({
+            "hookEventName": "PreInvocation",
+            "conversationId": "s-bp",
+            "workspacePaths": [ws.to_string_lossy()],
+            "invocationNum": 0,
+            "initialNumSteps": 2,
+            "lastUserInput": "next"
+        }),
+        std::time::Duration::from_secs(10),
+    );
+    let post_out = common::run_exe_with_timeout(
+        &["hook"],
+        &fx.home_dir,
+        None,
+        &json!({
+            "hookEventName": "PostToolUse",
+            "conversationId": "s-bp",
+            "workspacePaths": [ws.to_string_lossy()],
+            "toolCall": {
+                "id": "tc-steps",
+                "name": "update_steps",
+                "args": { "steps": [{ "title": "A", "status": "in_progress" }, { "title": "B", "status": "pending" }] }
+            },
+            "stepIdx": 3
+        }),
+        std::time::Duration::from_secs(10),
+    );
+    drop(lock);
+
+    let out = out_opt.expect("PreInvocation must exit cleanly on busy session lock");
+    assert!(out.status.success(), "{:?}", out.stderr);
+    assert!(elapsed < std::time::Duration::from_secs(10), "{elapsed:?}");
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(
+        stdout.trim().lines().count(),
+        1,
+        "expected single JSON line: {stdout}"
+    );
+    let parsed: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    let msg = injected_text(&parsed).expect("expected IO_ERROR notice");
+    assert!(
+        msg.starts_with("Cuenib 记忆目录暂不可用（IO_ERROR）"),
+        "unexpected notice: {msg}"
+    );
+    assert!(
+        !msg.contains("\"items\":"),
+        "must not emit catalog JSON: {msg}"
+    );
+
+    let post = post_out.0.expect("PostToolUse must exit cleanly");
+    assert!(post.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&post.stdout).unwrap(),
+        json!({})
+    );
+
+    // Confirmed digest and entries map must remain untouched.
+    let after: serde_json::Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    assert_eq!(after["deliveredDigest"], before["deliveredDigest"]);
+    assert_eq!(after["deliveredEntries"], before["deliveredEntries"]);
+
+    // After unlocking, next check sees the new entry cleanly.
+    let recovered = pre_inv(&fx, "s-bp", &ws, 0, 3, Some("after"));
+    let rec_msg = injected_text(&recovered).expect("expected recovered catalog");
+    assert!(rec_msg.contains("added-later"), "{rec_msg}");
+    assert!(
+        rec_msg.contains("移除 0"),
+        "must not report fake removed: {rec_msg}"
+    );
+}
+
+#[test]
+fn late_confirm_cannot_replace_newer_delivery() {
+    let mut fx = Fixture::new("late-confirm");
+    let ws = fx.base_dir.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    let _ = fx.call_bound(
+        "s-late",
+        std::slice::from_ref(&ws),
+        "memory_list",
+        json!({}),
+    );
+    let proj = cuenib::scope::resolve_project(std::slice::from_ref(&ws), None).unwrap();
+    let global_dir = fx.root_dir().join("global");
+    write_memory(&global_dir, "entry-1", "entry-1", "摘要1", "正文1");
+
+    let old_home = std::env::var_os("USERPROFILE");
+    let old_h = std::env::var_os("HOME");
+    // SAFETY: single test exercising in-process session state against isolated temp dir.
+    unsafe {
+        std::env::set_var("USERPROFILE", &fx.home_dir);
+        std::env::set_var("HOME", &fx.home_dir);
+    }
+
+    let ctx = cuenib::contracts::Context {
+        session: "s-late".to_string(),
+        project: proj.clone(),
+    };
+    let scan1 = cuenib::catalog::scan_with_diagnostics(&ctx, false).unwrap();
+    let batch1 = cuenib::session::plan_delivery(&ctx, &scan1.entries, Some(0)).unwrap();
+    let pending1 = batch1.pending.expect("batch 1 pending");
+
+    // Read entry-1 before batch 2 and late confirm.
+    let _ = fx.call_bound(
+        "s-late",
+        std::slice::from_ref(&ws),
+        "memory_read",
+        json!({ "scope": "global", "id": "entry-1" }),
+    );
+    let state_path = cuenib::host::session_state_path(&fx.root_dir(), "s-late");
+    let read_before: serde_json::Value =
+        serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    assert!(!read_before["lastRead"].as_object().unwrap().is_empty());
+
+    // Plan batch 2 with an additional note.
+    write_memory(&global_dir, "entry-2", "entry-2", "摘要2", "正文2");
+    let scan2 = cuenib::catalog::scan_with_diagnostics(&ctx, false).unwrap();
+    let batch2 = cuenib::session::plan_delivery(&ctx, &scan2.entries, Some(0)).unwrap();
+    let pending2 = batch2.pending.expect("batch 2 pending");
+    assert_ne!(pending1.delivery_id, pending2.delivery_id);
+
+    // Late confirm of batch 1 must NOT overwrite pending batch 2 or last_read.
+    cuenib::session::confirm_delivery("s-late", &pending1).unwrap();
+    let mid: serde_json::Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    assert_eq!(mid["pendingDelivery"], json!(true));
+    assert_eq!(mid["pendingDeliveryId"], json!(pending2.delivery_id));
+    assert_eq!(mid["lastRead"], read_before["lastRead"]);
+
+    // Confirming batch 2 succeeds and still preserves last_read.
+    cuenib::session::confirm_delivery("s-late", &pending2).unwrap();
+    let after: serde_json::Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    assert_eq!(after["pendingDelivery"], json!(false));
+    assert_eq!(after["deliveredDigest"], json!(pending2.digest));
+    assert_eq!(after["lastRead"], read_before["lastRead"]);
+
+    // Restore env vars.
+    unsafe {
+        match old_home {
+            Some(v) => std::env::set_var("USERPROFILE", v),
+            None => std::env::remove_var("USERPROFILE"),
+        }
+        match old_h {
+            Some(v) => std::env::set_var("HOME", v),
+            None => std::env::remove_var("HOME"),
+        }
+    }
+}

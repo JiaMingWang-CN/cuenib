@@ -499,6 +499,7 @@ pub(crate) struct CatalogOptions {
 
 #[derive(Debug, Clone)]
 pub struct PendingDelivery {
+    pub delivery_id: String,
     pub digest: String,
     pub entries_map: BTreeMap<String, String>,
     pub project: Option<String>,
@@ -616,10 +617,18 @@ pub(crate) fn plan_agy_delivery(
         if recover_suppression {
             state.task.turn_suppressed = true;
         }
-        // Mark delivery in flight before writing to stdout.
-        state.project = ctx.project.clone();
+        // Mark delivery in flight before writing to stdout without clobbering
+        // previously confirmed baseline fields.
+        let delivery_id = crate::host::random_hex(16)?;
+        pending.delivery_id = delivery_id.clone();
         state.pending_delivery = true;
-        save_session_state(&root, &ctx.session, &state);
+        state.pending_delivery_id = Some(delivery_id);
+        state.pending_project = ctx.project.clone();
+        if !try_save_session_state(&root, &ctx.session, &state) {
+            return Err(crate::contracts::CuenibError::io(
+                "failed to persist pending delivery state",
+            ));
+        }
 
         return Ok(DeliveryOutcome {
             message: Some(message),
@@ -817,20 +826,34 @@ pub(crate) fn plan_agy_delivery(
 }
 
 /// Clears `pending_delivery` and records the delivered catalog digest after stdout flush.
+/// Ignores stale/late confirmations whose batch `delivery_id` or project scope no longer match.
 pub fn confirm_delivery(session_id: &str, pending: &PendingDelivery) -> Result<()> {
     let root = ensure_root_initialized()?;
     let _lock = SessionLock::acquire(&root, session_id)?;
     let mut state = load_session_state(&root, session_id);
+    let matches = state.pending_delivery
+        && !pending.delivery_id.is_empty()
+        && state.pending_delivery_id.as_deref() == Some(pending.delivery_id.as_str())
+        && state.pending_project == pending.project;
+    if !matches {
+        return Ok(());
+    }
     state.project = pending.project.clone();
     state.delivered_digest = Some(pending.digest.clone());
     state.delivered_entries = pending.entries_map.clone();
     state.pending_delivery = false;
+    state.pending_delivery_id = None;
+    state.pending_project = None;
     state.turns_since_reminder = 0;
     state.long_loop_reminded = false;
     if pending.reminded_steps.is_some() {
         state.last_reminded_steps = pending.reminded_steps;
     }
-    save_session_state(&root, session_id, &state);
+    if !try_save_session_state(&root, session_id, &state) {
+        return Err(crate::contracts::CuenibError::io(
+            "failed to persist confirmed delivery state",
+        ));
+    }
     Ok(())
 }
 
@@ -863,14 +886,17 @@ pub(crate) fn plan_dsh_delivery(
     };
 
     let delivery_id = crate::host::random_hex(16)?;
-    state.project = ctx.project.clone();
     state.pending_delivery = true;
     state.pending_delivery_id = Some(delivery_id.clone());
     state.pending_message_id = Some(message_id.to_string());
     state.pending_digest = Some(pending.digest);
     state.pending_entries = pending.entries_map;
     state.pending_project = pending.project;
-    save_session_state(&root, &ctx.session, &state);
+    if !try_save_session_state(&root, &ctx.session, &state) {
+        return Err(crate::contracts::CuenibError::io(
+            "failed to persist pending DSH delivery state",
+        ));
+    }
 
     Ok((Some(message), Some(delivery_id)))
 }
@@ -988,6 +1014,7 @@ fn prepare_catalog(
     Ok(Some((
         message,
         PendingDelivery {
+            delivery_id: String::new(),
             digest,
             entries_map: current_map,
             project: ctx.project.clone(),
@@ -1024,6 +1051,10 @@ pub(crate) fn confirm_dsh_delivery(
     state.pending_delivery_id = None;
     state.pending_message_id = None;
     state.pending_project = None;
-    save_session_state(&root, session_id, &state);
+    if !try_save_session_state(&root, session_id, &state) {
+        return Err(crate::contracts::CuenibError::io(
+            "failed to persist confirmed DSH delivery state",
+        ));
+    }
     Ok(true)
 }
