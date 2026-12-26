@@ -27,7 +27,7 @@ const ENABLED_TOOLS = new Map([
   ],
   [
     'memory_write',
-    'Save a reusable preference, project convention or verified correction after checking memory_list. For a new note set id=note.name and expectAbsent=true. For updates use the existing id and set base to the revision from memory_read.',
+    'Save a reusable preference, project convention or verified correction after checking memory_list. Supply exactly one write condition: expectAbsent=true to create (id=note.name), or base=<revision from memory_read in this session> to update the existing id.',
   ],
   [
     'memory_forget',
@@ -279,11 +279,14 @@ export async function apply(ctx) {
     }
     if (ENABLED_TOOLS.has(exec?.name) && result && !result.isError) {
       noteToolActivity(exec?.agent?.session, MUTATION_TOOLS.has(exec.name));
+    } else if (exec?.name === 'todo_write') {
+      observeTodoResult(exec, result);
     }
   });
   if (typeof resultDispose === 'function') disposers.push(resultDispose);
 
   let noteToolActivity = () => {};
+  let observeTodoResult = () => {};
   let listTool;
   for (const [toolName, description] of ENABLED_TOOLS.entries()) {
     const schema = schemas[toolName];
@@ -372,6 +375,7 @@ export async function apply(ctx) {
 
   const delivery = registerDelivery(ctx, { tracker, exchange, listTool });
   noteToolActivity = delivery.noteToolActivity;
+  observeTodoResult = delivery.observeTodoResult;
   disposers.push(delivery.dispose);
 
   const cleanup = () => {

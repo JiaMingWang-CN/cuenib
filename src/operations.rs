@@ -62,11 +62,11 @@ pub fn schemas() -> Value {
                 },
                 "expectAbsent": {
                     "type": "boolean",
-                    "description": "Set true when creating a new memory entry."
+                    "description": "Required for creation. Set true, use id=note.name and omit base. Omit this field for updates."
                 },
                 "base": {
                     "type": "string",
-                    "description": "Revision returned by memory_read in this session when updating."
+                    "description": "Required for updates. Use the revision returned by memory_read in this session and omit expectAbsent. Omit base for creation."
                 },
                 "note": {
                     "type": "object",

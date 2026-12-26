@@ -18,6 +18,35 @@ fn make_write_note(name: &str, desc: &str, body: &str) -> Note {
 }
 
 #[test]
+fn missing_write_intent_explains_both_options_without_writing() {
+    let mut fx = Fixture::new("write-intent");
+    let roots = [fx.workspace_dir.clone()];
+    let mut args = json!({
+        "scope": "global",
+        "id": "runner",
+        "note": {"name": "runner", "description": "测试", "body": "使用虚拟环境"}
+    });
+    let path = fx.root_dir().join("global/runner.md");
+    let err = fx.call_bound("sess-i", &roots, "memory_write", args.clone());
+    assert_eq!(err["code"], "PRECONDITION_REQUIRED", "{err}");
+    assert!(!path.exists());
+    let message = err["message"].as_str().unwrap();
+    for hint in ["expectAbsent=true", "id=note.name", "memory_read", "base="] {
+        assert!(message.contains(hint), "{message}");
+    }
+
+    args["expectAbsent"] = json!(true);
+    let created = fx.call_bound("sess-i", &roots, "memory_write", args.clone());
+    assert_eq!(created["status"], "created", "{created}");
+    let original = fs::read(&path).unwrap();
+    args.as_object_mut().unwrap().remove("expectAbsent");
+    args["note"]["body"] = json!("禁止覆盖");
+    let err = fx.call_bound("sess-i", &roots, "memory_write", args);
+    assert_eq!(err["code"], "PRECONDITION_REQUIRED");
+    assert_eq!(fs::read(path).unwrap(), original);
+}
+
+#[test]
 fn create_dedup_name_conflict_case_alias_and_sensitive_rejection() {
     let mut fx = Fixture::new("write-create");
     let ws = fx.workspace_dir.clone();
@@ -430,4 +459,169 @@ fn hardlink_rejected_and_post_close_tamper_returns_verify_failed_without_rollbac
             None => std::env::remove_var("HOME"),
         }
     }
+}
+
+#[test]
+fn concurrent_agy_hook_checklist_and_mcp_read_write_preserve_state() {
+    use std::sync::{Arc, Barrier};
+
+    let mut fx = Fixture::new("agy-concurrent-state");
+    let ws = fx.base_dir.join("ws-conc");
+    fs::create_dir_all(&ws).unwrap();
+
+    // Prime initial catalog delivery and create two memories (one for concurrent updates, one for another session)
+    let _ = fx.hook(json!({
+        "hookEventName": "PreInvocation",
+        "conversationId": "conc-main",
+        "workspacePaths": [ws.to_string_lossy()],
+        "invocationNum": 0,
+        "initialNumSteps": 1
+    }));
+    let created = fx.call_bound(
+        "conc-main",
+        std::slice::from_ref(&ws),
+        "memory_write",
+        json!({
+            "scope": "project",
+            "id": "conc-note",
+            "expectAbsent": true,
+            "note": { "name": "conc-note", "description": "initial", "body": "v0" }
+        }),
+    );
+    assert_eq!(created["status"], "created");
+    let stale_rev = created["revision"].as_str().unwrap().to_string();
+
+    let other_created = fx.call_bound(
+        "conc-other",
+        std::slice::from_ref(&ws),
+        "memory_write",
+        json!({
+            "scope": "project",
+            "id": "other-note",
+            "expectAbsent": true,
+            "note": { "name": "other-note", "description": "other", "body": "o0" }
+        }),
+    );
+    assert_eq!(other_created["status"], "created");
+
+    // Pre-issue binding for hook thread; MCP runs on main thread across Barrier sync points
+    let hook_home = fx.home_dir.clone();
+    let hook_cwd = fx.mcp_cwd.clone();
+    let hook_ws = ws.clone();
+    let rounds = 6usize;
+    let barrier = Arc::new(Barrier::new(2));
+    let hook_barrier = Arc::clone(&barrier);
+    let hook_thread = std::thread::spawn(move || {
+        for r in 0..rounds {
+            hook_barrier.wait();
+            let steps = json!([
+                { "id": format!("t-{r}-a"), "title": format!("项A-{r}"), "status": "in_progress" },
+                { "id": format!("t-{r}-b"), "title": format!("项B-{r}"), "status": "pending" }
+            ]);
+            let payload = json!({
+                "hookEventName": "PostToolUse",
+                "conversationId": "conc-main",
+                "workspacePaths": [hook_ws.to_string_lossy()],
+                "stepIdx": (10 + r * 2) as u64,
+                "toolCall": {
+                    "id": format!("hook-conc-{r}"),
+                    "name": "update_steps",
+                    "args": { "steps": steps }
+                }
+            });
+            let mut child = std::process::Command::new(common::cuenib_exe())
+                .arg("hook")
+                .current_dir(&hook_cwd)
+                .env("USERPROFILE", &hook_home)
+                .env("HOME", &hook_home)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn hook");
+            {
+                use std::io::Write;
+                let mut stdin = child.stdin.take().unwrap();
+                stdin
+                    .write_all(serde_json::to_string(&payload).unwrap().as_bytes())
+                    .unwrap();
+            }
+            let out = child.wait_with_output().expect("wait hook");
+            assert!(out.status.success(), "hook failed: {:?}", out.stderr);
+            let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).expect("hook json");
+            assert_eq!(parsed, json!({}));
+        }
+    });
+
+    for r in 0..rounds {
+        barrier.wait();
+        let read = fx.call_bound(
+            "conc-main",
+            std::slice::from_ref(&ws),
+            "memory_read",
+            json!({ "scope": "project", "id": "conc-note" }),
+        );
+        let rev = read["revision"]
+            .as_str()
+            .expect("read must return revision")
+            .to_string();
+        let updated = fx.call_bound(
+            "conc-main",
+            std::slice::from_ref(&ws),
+            "memory_write",
+            json!({
+                "scope": "project",
+                "id": "conc-note",
+                "base": rev,
+                "note": {
+                    "name": "conc-note",
+                    "description": format!("round-{r}"),
+                    "body": format!("v{}", r + 1)
+                }
+            }),
+        );
+        assert_ne!(
+            updated["isError"],
+            json!(true),
+            "round {r} must not produce spurious conflict: {updated}"
+        );
+        assert_eq!(updated["status"], "updated");
+    }
+    hook_thread.join().expect("hook thread panicked");
+
+    // True stale revision is still rejected with CONFLICT
+    let stale = fx.call_bound(
+        "conc-main",
+        std::slice::from_ref(&ws),
+        "memory_write",
+        json!({
+            "scope": "project",
+            "id": "conc-note",
+            "base": stale_rev,
+            "note": { "name": "conc-note", "description": "stale", "body": "stale" }
+        }),
+    );
+    assert_eq!(stale["isError"], json!(true));
+    assert_eq!(stale["code"], "CONFLICT");
+
+    // Verify session state retained deliveredDigest, lastRead, checklist fingerprint, and mutation cooldown
+    let state_path = cuenib::host::session_state_path(&fx.root_dir(), "conc-main");
+    let state: serde_json::Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    assert!(
+        state["deliveredDigest"].is_string(),
+        "deliveredDigest lost: {state}"
+    );
+    assert!(
+        state["lastRead"].as_object().is_some_and(|m| !m.is_empty()),
+        "lastRead lost: {state}"
+    );
+    assert!(
+        state["task"]["checklistFingerprint"].is_string(),
+        "checklist fingerprint lost: {state}"
+    );
+    assert_eq!(
+        state["task"]["mutationCooldownPending"],
+        json!(true),
+        "mutation cooldown lost: {state}"
+    );
 }

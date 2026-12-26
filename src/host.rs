@@ -455,6 +455,88 @@ pub struct ReadStamp {
     pub instance: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PendingTaskCandidate {
+    Stage,
+    Wrapup,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskReminderState {
+    #[serde(default)]
+    pub checklist_fingerprint: Option<String>,
+    #[serde(default)]
+    pub checklist_total: u32,
+    #[serde(default)]
+    pub checklist_max_done: u32,
+    #[serde(default)]
+    pub checklist_last_done: u32,
+    #[serde(default)]
+    pub checklist_all_completed: bool,
+    #[serde(default)]
+    pub pending_candidate: Option<PendingTaskCandidate>,
+    #[serde(default)]
+    pub stage_or_fallback_reminded: bool,
+    #[serde(default)]
+    pub wrapup_reminded: bool,
+    #[serde(default)]
+    pub auto_reminder_count: u8,
+    #[serde(default)]
+    pub last_auto_call_index: Option<u64>,
+    #[serde(default)]
+    pub last_progress_inv: Option<u64>,
+    #[serde(default)]
+    pub progress_anchor_pending: bool,
+    #[serde(default)]
+    pub mutation_cooldown_pending: bool,
+    #[serde(default)]
+    pub mutation_cooldown_until_inv: Option<u64>,
+    #[serde(default)]
+    pub turn_suppressed: bool,
+    #[serde(default)]
+    pub last_step_idx: Option<u64>,
+    #[serde(default)]
+    pub seen_tool_call_ids: Vec<String>,
+    #[serde(default)]
+    pub last_user_input_hash: Option<String>,
+}
+
+impl TaskReminderState {
+    pub fn reset_turn(&mut self) {
+        let last_user_input_hash = self.last_user_input_hash.take();
+        *self = Self {
+            last_user_input_hash,
+            ..Self::default()
+        };
+    }
+
+    pub fn has_checklist(&self) -> bool {
+        self.checklist_fingerprint.is_some()
+    }
+
+    pub fn clear_checklist(&mut self) -> bool {
+        let changed = self.checklist_fingerprint.is_some()
+            || self.checklist_total != 0
+            || self.checklist_max_done != 0
+            || self.checklist_last_done != 0
+            || self.checklist_all_completed
+            || self.pending_candidate.is_some()
+            || self.progress_anchor_pending
+            || self.last_progress_inv.is_some();
+        self.checklist_fingerprint = None;
+        self.checklist_total = 0;
+        self.checklist_max_done = 0;
+        self.checklist_last_done = 0;
+        self.checklist_all_completed = false;
+        self.pending_candidate = None;
+        self.progress_anchor_pending = false;
+        self.last_progress_inv = None;
+        changed
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionState {
@@ -488,24 +570,56 @@ pub struct SessionState {
     pub last_reminded_steps: Option<u64>,
     #[serde(default)]
     pub long_loop_reminded: bool,
+    #[serde(default)]
+    pub task: TaskReminderState,
+}
+
+/// Resets reminder counters while the caller already holds `SessionLock`
+/// for `session_id`.
+pub(crate) fn record_tool_activity_locked(root: &Path, session_id: &str, is_mutation: bool) {
+    let mut state = load_session_state(root, session_id);
+    let mut changed = false;
+    if state.turns_since_reminder != 0 {
+        state.turns_since_reminder = 0;
+        changed = true;
+    }
+    if is_mutation {
+        if !state.long_loop_reminded {
+            state.long_loop_reminded = true;
+            changed = true;
+        }
+        if !state.task.mutation_cooldown_pending {
+            state.task.mutation_cooldown_pending = true;
+            changed = true;
+        }
+        if state.task.mutation_cooldown_until_inv.is_some() {
+            state.task.mutation_cooldown_until_inv = None;
+            changed = true;
+        }
+        if state.task.pending_candidate.is_some() {
+            state.task.pending_candidate = None;
+            changed = true;
+        }
+    }
+    if !changed {
+        return;
+    }
+    save_session_state(root, session_id, &state);
 }
 
 /// Resets reminder counters after a successful Cuenib memory tool call.
-/// Only mutating operations suppress the single long-loop wrap-up reminder for
-/// the current turn so a read-only `memory_list` dedup check at turn start
-/// does not silence the end-of-loop reminder.
+/// Only mutating operations suppress the legacy long-loop wrap-up reminder for
+/// the current turn and start the 5-call cooldown for checklist-triggered
+/// reminders so a read-only `memory_list` dedup check at turn start does not
+/// silence end-of-loop or stage reminders.
 pub fn record_tool_activity(session_id: &str, is_mutation: bool) {
     let Ok(root) = ensure_root_initialized() else {
         return;
     };
-    let mut state = load_session_state(&root, session_id);
-    let target_long_loop = state.long_loop_reminded || is_mutation;
-    if state.turns_since_reminder == 0 && state.long_loop_reminded == target_long_loop {
+    let Ok(_lock) = crate::windows::SessionLock::acquire(&root, session_id) else {
         return;
-    }
-    state.turns_since_reminder = 0;
-    state.long_loop_reminded = target_long_loop;
-    save_session_state(&root, session_id, &state);
+    };
+    record_tool_activity_locked(&root, session_id, is_mutation);
 }
 
 pub fn session_state_path(root: &Path, session_id: &str) -> PathBuf {
@@ -523,14 +637,14 @@ pub fn load_session_state(root: &Path, session_id: &str) -> SessionState {
         .unwrap_or_default()
 }
 
-pub fn save_session_state(root: &Path, session_id: &str, state: &SessionState) {
+pub(crate) fn try_save_session_state(root: &Path, session_id: &str, state: &SessionState) -> bool {
     let dir = root.join("runtime").join("sessions");
     if fs::create_dir_all(&dir).is_err() {
-        return;
+        return false;
     }
     let path = session_state_path(root, session_id);
     let Ok(bytes) = serde_json::to_vec(state) else {
-        return;
+        return false;
     };
     let tmp = dir.join(format!(
         "{}.tmp.{}",
@@ -540,9 +654,19 @@ pub fn save_session_state(root: &Path, session_id: &str, state: &SessionState) {
             .collect::<String>(),
         random_hex(4).unwrap_or_else(|_| std::process::id().to_string())
     ));
-    if fs::write(&tmp, bytes).is_ok() && fs::rename(&tmp, &path).is_err() {
+    if fs::write(&tmp, bytes).is_err() {
         let _ = fs::remove_file(&tmp);
+        return false;
     }
+    if fs::rename(&tmp, &path).is_err() {
+        let _ = fs::remove_file(&tmp);
+        return false;
+    }
+    true
+}
+
+pub fn save_session_state(root: &Path, session_id: &str, state: &SessionState) {
+    let _ = try_save_session_state(root, session_id, state);
 }
 
 pub fn strip_internal_fields(args: &Value) -> Value {

@@ -293,6 +293,7 @@ export async function openHost(options = {}) {
     runPreStep: (payload, baseNext) => runWaterfall('agent/pre-step', payload, baseNext),
     runAssemble: (assembly, context) =>
       runWaterfall('system-prompt/assemble', assembly, context, async () => assembly),
+    emitToolResult: (exec, result) => emitOrWaterfall('tools/result', exec, result),
     close,
   };
 }

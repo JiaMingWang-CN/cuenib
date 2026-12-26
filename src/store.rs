@@ -224,7 +224,7 @@ where
     let scope_name = input.scope.as_str();
     let Some(base) = input.base.as_deref().filter(|s| !s.is_empty()) else {
         return Err(CuenibError::precondition_required(format!(
-            "updating an existing memory requires reading it first and supplying base revision. Call memory_read(scope='{scope_name}', id='{}') first, then retry memory_write with base=<returned revision>.",
+            "Choose one memory_write mode. To create, set expectAbsent=true and id=note.name, omitting base. To update, call memory_read(scope='{scope_name}', id='{}') in this session, then retry with base=<returned revision>, omitting expectAbsent.",
             input.id
         )));
     };

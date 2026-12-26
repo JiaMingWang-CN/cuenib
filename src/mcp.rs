@@ -64,7 +64,7 @@ impl CuenibServer {
             Tool::new(
                 Cow::Borrowed("memory_write"),
                 Cow::Borrowed(
-                    "Save a reusable preference, project convention or verified correction after checking memory_list. For a new note set id=note.name and expectAbsent=true. For updates use the existing id and set base to the revision from memory_read.",
+                    "Save a reusable preference, project convention or verified correction after checking memory_list. Supply exactly one write condition: expectAbsent=true to create (id=note.name), or base=<revision from memory_read in this session> to update the existing id.",
                 ),
                 Arc::new(memory_write_schema),
             ),
@@ -121,11 +121,19 @@ impl CuenibServer {
         }
 
         let clean_args = strip_internal_fields(&args);
+        let root = match crate::host::ensure_root_initialized() {
+            Ok(root) => root,
+            Err(err) => return Self::json_err(&err),
+        };
+        let _session_lock = match crate::windows::SessionLock::acquire(&root, &ctx.session) {
+            Ok(lock) => lock,
+            Err(err) => return Self::json_err(&err),
+        };
         match operations::execute(&ctx, name, &clean_args) {
             Ok(val) => {
                 let is_mutation =
                     matches!(name, "memory_write" | "memory_forget" | "memory_restore");
-                crate::host::record_tool_activity(&ctx.session, is_mutation);
+                crate::host::record_tool_activity_locked(&root, &ctx.session, is_mutation);
                 Self::json_ok(val)
             }
             Err(err) => Self::json_err(&err),

@@ -28,6 +28,18 @@
           }
         ]
       }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "^update_steps$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": ".\\bin\\cuenib.exe hook",
+            "timeout": 10
+          }
+        ]
+      }
     ]
   }
 }

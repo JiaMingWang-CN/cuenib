@@ -54,8 +54,102 @@ fn handle_event_with_confirm(
     match event {
         "PreInvocation" => handle_pre_invocation(payload),
         "PreToolUse" => Ok((handle_pre_tool_use(payload)?, None)),
+        "PostToolUse" => Ok((handle_post_tool_use(payload), None)),
         _ => Ok((json!({}), None)),
     }
+}
+
+fn is_subagent_payload(payload: &Value) -> bool {
+    if payload
+        .get("isSubagent")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || payload
+            .get("subagent")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    {
+        return true;
+    }
+    let session_id = payload
+        .get("conversationId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    for key in ["parentConversationId", "rootConversationId"] {
+        if let Some(other) = payload
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && other != session_id
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_tool_error(payload: &Value) -> bool {
+    if payload
+        .get("isError")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    if payload
+        .get("toolResult")
+        .and_then(|v| v.get("isError"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    match payload.get("error") {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => false,
+        Some(Value::String(s)) => !s.trim().is_empty(),
+        Some(Value::Bool(true)) | Some(Value::Object(_)) | Some(Value::Array(_)) => true,
+        Some(Value::Number(_)) => true,
+    }
+}
+
+fn handle_post_tool_use(payload: &Value) -> Value {
+    if has_tool_error(payload) || is_subagent_payload(payload) {
+        return json!({});
+    }
+    let Some(tool_call) = payload.get("toolCall") else {
+        return json!({});
+    };
+    let name = tool_call.get("name").and_then(Value::as_str).unwrap_or("");
+    if name != "update_steps" {
+        return json!({});
+    }
+    let Some(args) = tool_call.get("args") else {
+        return json!({});
+    };
+    let Some(session_id) = payload
+        .get("conversationId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return json!({});
+    };
+    if crate::host::ensure_root_initialized().is_err() {
+        return json!({});
+    }
+    let Ok(project) = resolve_payload_project(payload) else {
+        return json!({});
+    };
+    let ctx = crate::contracts::Context {
+        session: session_id.to_string(),
+        project,
+    };
+    let tool_call_id = tool_call.get("id").and_then(Value::as_str);
+    let step_idx = payload.get("stepIdx").and_then(Value::as_u64);
+    crate::session::observe_agy_steps(&ctx, args, tool_call_id, step_idx);
+    json!({})
 }
 
 pub fn extract_roots(payload: &Value) -> Vec<PathBuf> {
@@ -120,12 +214,16 @@ fn handle_pre_invocation(payload: &Value) -> Result<(Value, Option<(String, Pend
     let scan = crate::catalog::scan_with_diagnostics(&ctx, false)?;
     let invocation_num = payload.get("invocationNum").and_then(|v| v.as_u64());
     let initial_num_steps = payload.get("initialNumSteps").and_then(|v| v.as_u64());
+    let last_user_input = payload.get("lastUserInput").and_then(Value::as_str);
+    let is_subagent = is_subagent_payload(payload);
     let outcome = crate::session::plan_agy_delivery(
         &ctx,
         &scan.entries,
         invocation_num,
         initial_num_steps,
         scan.diagnostics.len(),
+        last_user_input,
+        is_subagent,
     )?;
 
     match outcome.message {

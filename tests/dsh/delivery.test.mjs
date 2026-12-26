@@ -514,3 +514,512 @@ test('dsh_blocks_direct_file_writes_to_cuenib_root', async () => {
     await host.close();
   }
 });
+
+test('dsh_task_memory_todo_boundaries_signals_suppression_and_edge_cases', async () => {
+  let exchangeCount = 0;
+  const host = await openHost({
+    exchangeWrapper: async (req, signal, run) => {
+      exchangeCount += 1;
+      return run(req, signal);
+    },
+  });
+  try {
+    const cwd = path.join(host.baseDir, 'ws-task-dsh');
+    mkdirSync(cwd, { recursive: true });
+    const session = host.createSession('sess-task-dsh', cwd);
+    const agent = { id: session.id, session };
+    const mkUser = (id, text) => ({
+      id,
+      role: 'user',
+      content: [{ type: 'text', text }],
+      source: { kind: 'user' },
+    });
+    const runStep = (messages, step, turn, signal = new AbortController().signal) =>
+      host.runPreStep({ agent, messages, step, turn, signal }, async () => ({
+        kind: 'proceed',
+        messages,
+      }));
+    const lastKind = (res) => res.messages[res.messages.length - 1]?.source?.kind;
+    const lastText = (res) => res.messages[res.messages.length - 1]?.content?.[0]?.text ?? '';
+    const emitTodo = (todos, { isError = false, name = 'todo_write', token = Symbol('todo'), targetAgent = agent } = {}) => {
+      host.emitToolResult(
+        { name, callId: 'call-1', token, agent: targetAgent, arguments: { todos }, signal: new AbortController().signal },
+        { isError, content: [] },
+      );
+    };
+
+    const todosInit = [
+      { content: '实现功能', status: 'in_progress' },
+      { content: '补充测试', status: 'pending' },
+    ];
+    const todosMid = [
+      { content: '实现功能', status: 'completed' },
+      { content: '补充测试', status: 'in_progress' },
+    ];
+    const todosDone = [
+      { content: '实现功能', status: 'completed' },
+      { content: '补充测试', status: 'completed' },
+    ];
+
+    // Turn 1: initial catalog delivery wins over correction signal (no stacking)
+    const u1 = mkUser('u1', '以后默认统一用 pnpm');
+    const s1 = await runStep([u1], 1, 1);
+    assert.equal(lastKind(s1), 'cuenib-catalog');
+    assert.doesNotMatch(lastText(s1), /偏好变更/);
+    session.commitUserMessage(s1.messages[s1.messages.length - 1]);
+    await new Promise((r) => setTimeout(r, 250));
+
+    // Non-trigger words stay silent
+    const uNeg = mkUser('u-neg', '这次不要破坏测试，必须通过编译并检查交付规范');
+    const sNeg = await runStep([uNeg], 1, 2);
+    assert.notEqual(lastKind(sNeg), 'cuenib-reminder');
+
+    // Suppression mutes correction and autonomous reminders for the turn
+    const uSup = mkUser('u-sup', '禁止记忆，只读分析一下，记住这个参数也别存');
+    const sSup = await runStep([uSup], 1, 3);
+    assert.notEqual(lastKind(sSup), 'cuenib-reminder');
+    emitTodo(todosInit);
+    emitTodo(todosDone);
+    const sSupLoop = await runStep([uSup], 10, 3);
+    assert.notEqual(lastKind(sSupLoop), 'cuenib-reminder');
+
+    // Explicit correction triggers once on new input
+    const uCor = mkUser('u-cor', '以后默认统一用 pnpm');
+    const sCor = await runStep([uCor], 1, 4);
+    assert.equal(lastKind(sCor), 'cuenib-reminder');
+    assert.match(lastText(sCor), /偏好变更/);
+    session.commitUserMessage(sCor.messages[sCor.messages.length - 1]);
+
+    // Turn 5: stage at step 9 (callIndex 8), NOT at step 8 (callIndex 7); no extra bridge calls mid-turn
+    const u5 = mkUser('u5', '执行两项任务');
+    const s5_1 = await runStep([u5], 1, 5);
+    assert.notEqual(lastKind(s5_1), 'cuenib-reminder');
+    const exBeforeMid = exchangeCount;
+    emitTodo(todosInit);
+    emitTodo(todosMid);
+    assert.notEqual(lastKind(await runStep([u5], 8, 5)), 'cuenib-reminder');
+    // Outer run_code result must not be parsed as todo_write
+    emitTodo(todosDone, { name: 'run_code' });
+    assert.notEqual(lastKind(await runStep([u5], 9, 5)), 'cuenib-reminder');
+    assert.equal(exchangeCount, exBeforeMid, 'mid-turn checklist checks must not spawn extra bridge calls');
+
+    // Re-trigger stage at step 9 (callIndex 8) in turn 6
+    const u6 = mkUser('u6', '继续两项任务');
+    await runStep([u6], 1, 6);
+    emitTodo(todosInit);
+    // Error result must be ignored
+    emitTodo(todosMid, { isError: true });
+    // Duplicate token is ignored
+    const tokDup = Symbol('dup');
+    emitTodo(todosMid, { token: tokDup });
+    emitTodo(todosMid, { token: tokDup });
+    const stage6 = await runStep([u6], 9, 6);
+    assert.equal(lastKind(stage6), 'cuenib-reminder');
+    assert.match(lastText(stage6), /下次易重犯/);
+
+    // Wrapup at step 18 (callIndex 17, distance 9 < 10) is skipped and discarded
+    emitTodo(todosDone);
+    assert.notEqual(lastKind(await runStep([u6], 18, 6)), 'cuenib-reminder');
+    // Rebuild and finish at step 19 (callIndex 18, distance 10 >= 10) -> wrapup fires
+    const bInit = [
+      { content: '核对配置', status: 'in_progress' },
+      { content: '运行验证', status: 'pending' },
+    ];
+    const bDone = [
+      { content: '核对配置', status: 'completed' },
+      { content: '运行验证', status: 'completed' },
+    ];
+    emitTodo(bInit);
+    emitTodo(bDone);
+    const wrap6 = await runStep([u6], 19, 6);
+    assert.equal(lastKind(wrap6), 'cuenib-reminder');
+    assert.match(lastText(wrap6), /全部完成/);
+    // After wrapup, rebuilding checklist never re-opens autonomous reminders in turn 6
+    emitTodo(todosInit);
+    emitTodo(todosMid);
+    assert.notEqual(lastKind(await runStep([u6], 35, 6)), 'cuenib-reminder');
+
+    // Turn 7: mutation cooldown skips 5 calls after write, allows new change on 6th call
+    const u7 = mkUser('u7', '维护记忆并继续');
+    await runStep([u7], 1, 7);
+    await runStep([u7], 8, 7); // activeCallIndex = 7
+    await host.call(
+      'memory_write',
+      {
+        scope: 'project',
+        id: 'dsh-cd-note',
+        expectAbsent: true,
+        note: { name: 'dsh-cd-note', description: 'd', body: 'b' },
+      },
+      { agent },
+    );
+    // Cooldown skips callIndex 8..12 (steps 9..13); step 14 (callIndex 13) is the 6th call
+    const cInit = [
+      { id: '1', content: 'C1', status: 'in_progress' },
+      { id: '2', content: 'C2', status: 'pending' },
+    ];
+    const cDone = [
+      { id: '1', content: 'C1', status: 'completed' },
+      { id: '2', content: 'C2', status: 'completed' },
+    ];
+    emitTodo(cInit);
+    emitTodo(cDone);
+    assert.notEqual(lastKind(await runStep([u7], 13, 7)), 'cuenib-reminder');
+    emitTodo(bInit);
+    emitTodo(bDone);
+    const afterCd = await runStep([u7], 14, 7);
+    assert.equal(lastKind(afterCd), 'cuenib-reminder');
+    assert.match(lastText(afterCd), /全部完成/);
+
+    // Turn 8: same-ID rename + complete simultaneously only rebuilds baseline; all-completed skips stall fallback
+    const u8 = mkUser('u8', '改名并完成');
+    await runStep([u8], 1, 8);
+    emitTodo([
+      { id: '1', content: '旧名字', status: 'in_progress' },
+      { id: '2', content: '第二项', status: 'pending' },
+    ]);
+    emitTodo([
+      { id: '1', content: '新名字', status: 'completed' },
+      { id: '2', content: '第二项', status: 'completed' },
+    ]);
+    assert.notEqual(lastKind(await runStep([u8], 9, 8)), 'cuenib-reminder');
+    assert.notEqual(lastKind(await runStep([u8], 22, 8)), 'cuenib-reminder');
+
+    // Subagent session is ignored
+    const subSess = host.createSession('sess-sub', cwd);
+    subSess.header.origin = 'subagent';
+    const subAgent = { id: subSess.id, session: subSess };
+    const subStep = await host.runPreStep(
+      { agent: subAgent, messages: [mkUser('su1', '以后默认统一用 pnpm')], step: 1, turn: 1 },
+      async () => ({ kind: 'proceed', messages: [mkUser('su1', '以后默认统一用 pnpm')] }),
+    );
+    assert.notEqual(lastKind(subStep), 'cuenib-reminder');
+
+    // Workspace switch clears pending candidate immediately
+    emitTodo(todosInit);
+    emitTodo(todosMid);
+    const ws2 = path.join(host.baseDir, 'ws-task-dsh-2');
+    mkdirSync(ws2, { recursive: true });
+    session.switchWorkspace(ws2);
+    const swRes = await runStep([u8], 9, 8);
+    assert.equal(lastKind(swRes), 'cuenib-catalog');
+    assert.doesNotMatch(lastText(swRes), /下次易重犯/);
+
+    // Abort clears pending candidate
+    emitTodo(todosInit);
+    emitTodo(todosMid);
+    const ac = new AbortController();
+    ac.abort();
+    await runStep([u8], 9, 8, ac.signal);
+    assert.notEqual(lastKind(await runStep([u8], 9, 8)), 'cuenib-reminder');
+  } finally {
+    await host.close();
+  }
+});
+
+test('dsh_clause_scoped_suppression_blocks_negated_saves_without_blocking_corrections', async () => {
+  const host = await openHost();
+  try {
+    const cwd = path.join(host.baseDir, 'ws-cs-dsh');
+    mkdirSync(cwd, { recursive: true });
+    const session = host.createSession('sess-cs-dsh', cwd);
+    const agent = { id: session.id, session };
+    const mkUser = (id, text) => ({
+      id,
+      role: 'user',
+      content: [{ type: 'text', text }],
+      source: { kind: 'user' },
+    });
+    const runStep = (messages, step, turn) =>
+      host.runPreStep({ agent, messages, step, turn }, async () => ({
+        kind: 'proceed',
+        messages,
+      }));
+    const lastKind = (res) => res.messages[res.messages.length - 1]?.source?.kind;
+    const lastText = (res) => res.messages[res.messages.length - 1]?.content?.[0]?.text ?? '';
+    const emitTodo = (todos) => {
+      host.emitToolResult(
+        { name: 'todo_write', callId: 'c', token: Symbol('t'), agent, arguments: { todos }, signal: new AbortController().signal },
+        { isError: false, content: [] },
+      );
+    };
+
+    const sInit = [
+      { content: '步骤1', status: 'in_progress' },
+      { content: '步骤2', status: 'pending' },
+    ];
+    const sMid = [
+      { content: '步骤1', status: 'completed' },
+      { content: '步骤2', status: 'in_progress' },
+    ];
+    const sDone = [
+      { content: '步骤1', status: 'completed' },
+      { content: '步骤2', status: 'completed' },
+    ];
+
+    const u0 = mkUser('u0', '初始化');
+    const c0 = await runStep([u0], 1, 1);
+    session.commitUserMessage(c0.messages[c0.messages.length - 1]);
+    await new Promise((r) => setTimeout(r, 250));
+
+    const negatives = [
+      '不要把这次的结果写入记忆',
+      '这次不需要记住',
+      'Do not save this result to memory',
+      '这次不存',
+      '以后不要保存这条记忆',
+    ];
+    for (let i = 0; i < negatives.length; i += 1) {
+      const turn = 2 + i;
+      const u = mkUser(`neg-${i}`, negatives[i]);
+      assert.notEqual(lastKind(await runStep([u], 1, turn)), 'cuenib-reminder', `turn start: ${negatives[i]}`);
+      emitTodo(sInit);
+      emitTodo(sMid);
+      assert.notEqual(lastKind(await runStep([u], 9, turn)), 'cuenib-reminder', `stage: ${negatives[i]}`);
+      emitTodo(sDone);
+      assert.notEqual(lastKind(await runStep([u], 19, turn)), 'cuenib-reminder', `wrapup: ${negatives[i]}`);
+      assert.notEqual(lastKind(await runStep([u], 21, turn)), 'cuenib-reminder', `stall: ${negatives[i]}`);
+    }
+
+    const rules = [
+      '请记住，以后用户不存在时要返回404',
+      '请记住，以后不要保存明文密码',
+      '请记住，以后不要记录访问令牌',
+    ];
+    for (const [i, text] of rules.entries()) {
+      const result = await runStep([mkUser(`rule-${i}`, text)], 1, 7 + i);
+      assert.equal(lastKind(result), 'cuenib-reminder', text);
+      assert.match(lastText(result), /偏好变更/);
+    }
+    const uPos = mkUser('u-pos', '记住以后不要用 npm，统一用 pnpm');
+    const sPos = await runStep([uPos], 1, 10);
+    assert.equal(lastKind(sPos), 'cuenib-reminder');
+    assert.match(lastText(sPos), /偏好变更/);
+    assert.notEqual(lastKind(await runStep([uPos], 2, 10)), 'cuenib-reminder');
+
+    const uOrd = mkUser('u-ord', '这次必须通过测试');
+    assert.notEqual(lastKind(await runStep([uOrd], 1, 11)), 'cuenib-reminder');
+  } finally {
+    await host.close();
+  }
+});
+
+test('dsh_lost_reminder_confirm_abort_reject_and_late_catalog_confirm', async () => {
+  let exchangeCount = 0;
+  let delayConfirm = null;
+  let failNextConfirm = false;
+  const host = await openHost({
+    exchangeWrapper: async (req, signal, run) => {
+      exchangeCount += 1;
+      if (req.op === 'confirm' && failNextConfirm) {
+        failNextConfirm = false;
+        return { accepted: false };
+      }
+      if (req.op === 'confirm' && delayConfirm) {
+        const wait = delayConfirm;
+        delayConfirm = null;
+        await wait;
+      }
+      return run(req, signal);
+    },
+  });
+  try {
+    const cwd = path.join(host.baseDir, 'ws-task3-dsh');
+    const cwd2 = path.join(host.baseDir, 'ws-task3-dsh-2');
+    mkdirSync(cwd, { recursive: true });
+    mkdirSync(cwd2, { recursive: true });
+    const mkUser = (id, text) => ({
+      id,
+      role: 'user',
+      content: [{ type: 'text', text }],
+      source: { kind: 'user' },
+    });
+    const lastKind = (res) => res.messages[res.messages.length - 1]?.source?.kind;
+    const lastText = (res) => res.messages[res.messages.length - 1]?.content?.[0]?.text ?? '';
+    const emitTodo = (agent, todos) => {
+      host.emitToolResult(
+        { name: 'todo_write', callId: 'c', token: Symbol('t'), agent, arguments: { todos }, signal: new AbortController().signal },
+        { isError: false, content: [] },
+      );
+    };
+    const sInit = [
+      { content: '任务一', status: 'in_progress' },
+      { content: '任务二', status: 'pending' },
+    ];
+    const sMid = [
+      { content: '任务一', status: 'completed' },
+      { content: '任务二', status: 'in_progress' },
+    ];
+    const sDone = [
+      { content: '任务一', status: 'completed' },
+      { content: '任务二', status: 'completed' },
+    ];
+
+    // Session A: lost reminder confirmation must NOT block later turns or spawn extra mid-turn bridge calls
+    const sessA = host.createSession('sess-a-lost', cwd);
+    const agentA = { id: sessA.id, session: sessA };
+    let nextCallsA = 0;
+    const stepA = (messages, step, turn, signal = new AbortController().signal) =>
+      host.runPreStep({ agent: agentA, messages, step, turn, signal }, async () => {
+        nextCallsA += 1;
+        return { kind: 'proceed', messages };
+      });
+    const a1 = await stepA([mkUser('a1', '开始')], 1, 1);
+    assert.equal(lastKind(a1), 'cuenib-catalog');
+    sessA.commitUserMessage(a1.messages[a1.messages.length - 1]);
+    await new Promise((r) => setTimeout(r, 250));
+    const aCor = await stepA([mkUser('a2', '以后默认统一用 pnpm')], 1, 2);
+    assert.equal(lastKind(aCor), 'cuenib-reminder');
+    assert.match(lastText(aCor), /偏好变更/);
+    // Intentionally do NOT commit aCor!
+    const a3User = mkUser('a3', '执行两项任务');
+    await stepA([a3User], 1, 3);
+    const exBeforeA = exchangeCount;
+    emitTodo(agentA, sInit);
+    emitTodo(agentA, sMid);
+    const aStage = await stepA([a3User], 9, 3);
+    assert.equal(exchangeCount, exBeforeA, 'lost reminder confirm must not trigger extra mid-turn bridge calls');
+    assert.equal(lastKind(aStage), 'cuenib-reminder', 'session A stage reminder must still fire on turn 3');
+    assert.match(lastText(aStage), /下次易重犯/);
+    assert.equal(nextCallsA, 4, 'next() must be called exactly once per pre-step');
+
+    // Session B: abort on step 9 discards pending stage candidate; step 10 must NOT emit stale candidate
+    const sessB = host.createSession('sess-b-abort', cwd);
+    const agentB = { id: sessB.id, session: sessB };
+    const stepB = (messages, step, turn, signal = new AbortController().signal, decisionKind = 'proceed') =>
+      host.runPreStep({ agent: agentB, messages, step, turn, signal }, async () => ({
+        kind: decisionKind,
+        messages,
+      }));
+    const b1 = await stepB([mkUser('b1', '开始')], 1, 1);
+    sessB.commitUserMessage(b1.messages[b1.messages.length - 1]);
+    await new Promise((r) => setTimeout(r, 250));
+    const b2User = mkUser('b2', '排查任务');
+    await stepB([b2User], 1, 2);
+    emitTodo(agentB, sInit);
+    emitTodo(agentB, sMid);
+    const abortAc = new AbortController();
+    abortAc.abort();
+    await stepB([b2User], 9, 2, abortAc.signal);
+    const b10 = await stepB([b2User], 10, 2);
+    assert.notEqual(lastKind(b10), 'cuenib-reminder', 'aborted step 9 must discard stale stage candidate before step 10');
+    // New progress later in same turn still fires within original budget
+    emitTodo(agentB, sDone);
+    const bWrap = await stepB([b2User], 11, 2);
+    assert.equal(lastKind(bWrap), 'cuenib-reminder');
+    assert.match(lastText(bWrap), /全部完成/);
+
+    // Reject also discards pending candidate without resetting used budget
+    const b3User = mkUser('b3', '拒绝测试');
+    await stepB([b3User], 1, 3);
+    emitTodo(agentB, sInit);
+    emitTodo(agentB, sMid);
+    await stepB([b3User], 9, 3, new AbortController().signal, 'reject');
+    assert.notEqual(lastKind(await stepB([b3User], 10, 3)), 'cuenib-reminder');
+
+    // Session C: failed catalog confirm re-delivers safely; late confirm after workspace switch does not overwrite new scope
+    const sessC = host.createSession('sess-c-late', cwd);
+    const agentC = { id: sessC.id, session: sessC };
+    const stepC = (messages, step, turn) =>
+      host.runPreStep({ agent: agentC, messages, step, turn }, async () => ({
+        kind: 'proceed',
+        messages,
+      }));
+    failNextConfirm = true;
+    const c1 = await stepC([mkUser('c1', '首步')], 1, 1);
+    assert.equal(lastKind(c1), 'cuenib-catalog');
+    sessC.commitUserMessage(c1.messages[c1.messages.length - 1]);
+    await new Promise((r) => setTimeout(r, 250));
+    const cRetry = await stepC([mkUser('c1', '首步')], 2, 1);
+    assert.equal(lastKind(cRetry), 'cuenib-catalog', 'failed catalog confirm must re-deliver');
+
+    let resolveLate;
+    delayConfirm = new Promise((r) => { resolveLate = r; });
+    sessC.commitUserMessage(cRetry.messages[cRetry.messages.length - 1]);
+    await new Promise((r) => setTimeout(r, 50));
+    sessC.switchWorkspace(cwd2);
+    const cSw = await stepC([mkUser('c2', '切换工作区')], 1, 2);
+    assert.equal(lastKind(cSw), 'cuenib-catalog');
+    sessC.commitUserMessage(cSw.messages[cSw.messages.length - 1]);
+    resolveLate();
+    await new Promise((r) => setTimeout(r, 250));
+    const cAfterLate = await stepC([mkUser('c2', '切换工作区')], 2, 2);
+    assert.notEqual(lastKind(cAfterLate), 'cuenib-catalog', 'late confirm from old workspace must not clobber new confirmed scope');
+  } finally {
+    await host.close();
+  }
+});
+
+test('dsh_partial_correction_preserves_other_conventions_and_rules_stay_isolated', async () => {
+  const host = await openHost();
+  try {
+    const cwd = path.join(host.baseDir, 'ws-partial');
+    mkdirSync(cwd, { recursive: true });
+    const session = host.createSession('sess-partial', cwd);
+    const agent = { id: session.id, session };
+
+    // Guidance must not leak AGY-specific fields/paths
+    const guidanceText = host.tools.get('memory_list').guidance.text;
+    assert.equal(guidanceText.includes('_cuenibBinding'), false);
+    assert.equal(guidanceText.includes('~/.gemini/cuenib/'), false);
+    assert.equal(guidanceText.includes('适用范围'), true);
+
+    // Seed two lasting conventions: pnpm + Biome + Vitest
+    const c1 = await host.call(
+      'memory_write',
+      {
+        scope: 'project',
+        id: 'tooling',
+        expectAbsent: true,
+        note: {
+          name: 'tooling',
+          description: '主工作区使用 pnpm 与 Biome',
+          body: '安装使用 pnpm，格式化使用 Biome。',
+        },
+      },
+      { agent },
+    );
+    const c2 = await host.call(
+      'memory_write',
+      {
+        scope: 'project',
+        id: 'testing',
+        expectAbsent: true,
+        note: {
+          name: 'testing',
+          description: '单元测试使用 Vitest（主工作区）',
+          body: '默认运行 Vitest。',
+        },
+      },
+      { agent },
+    );
+    assert.equal(c1.status, 'created');
+    assert.equal(c2.status, 'created');
+
+    // Partial correction updates only testing -> Jest after read; tooling remains untouched
+    const readTest = await host.call('memory_read', { scope: 'project', id: 'testing' }, { agent });
+    const upd = await host.call(
+      'memory_write',
+      {
+        scope: 'project',
+        id: 'testing',
+        base: readTest.revision,
+        note: {
+          name: 'testing',
+          description: '单元测试使用 Jest（主工作区）',
+          body: '主工作区改用 Jest；其余约定不变。',
+        },
+      },
+      { agent },
+    );
+    assert.equal(upd.status, 'updated');
+    const readTool = await host.call('memory_read', { scope: 'project', id: 'tooling' }, { agent });
+    assert.equal(readTool.revision, c1.revision);
+    assert.match(readTool.body, /pnpm/);
+    assert.match(readTool.body, /Biome/);
+    const readTestAfter = await host.call('memory_read', { scope: 'project', id: 'testing' }, { agent });
+    assert.match(readTestAfter.body, /Jest/);
+  } finally {
+    await host.close();
+  }
+});

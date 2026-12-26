@@ -13,10 +13,13 @@ Cuenib is a local long-term memory plugin for Antigravity (AGY) Desktop / CLI an
 
 The goal is to carry personal preferences, project conventions and verified lessons into new sessions so users can avoid repeating corrections. Each memory has a name, a summary and a Markdown body. The agent sees a bounded directory first (16 KiB paginated) and reads full bodies on demand.
 
+[Pre-release checks for v0.3.1](docs/validation/2026-12-26-task-memory-windows.md) covered four live sessions per host. AGY used the corrected heading in a fresh session. DSH initially missed the heading. After the user clarified the reporting rules, a fresh session used the project virtual environment, the new heading, and a separate section for unverified items. This round did not cover every DSH mode.
+
 ## Entry points, tools, and storage
 
-- AGY runs `cuenib hook` for `PreInvocation` and `PreToolUse`, and `cuenib mcp` for the MCP server. Both share the bundled `cuenib.exe` (no Node or Rust runtime required; target Windows systems need standard `VCRUNTIME140.dll`).
+- AGY runs `cuenib hook` for `PreInvocation`, `PreToolUse`, and `PostToolUse` matched strictly to `^update_steps$` (read-only checklist observation returning `{}`), and `cuenib mcp` for the MCP server. Both share the bundled `cuenib.exe` (no Node or Rust runtime required; target Windows systems need standard `VCRUNTIME140.dll`).
 - Exposed MCP tools: `memory_list`, `memory_read`, `memory_write`, `memory_forget`, and `memory_restore`.
+- In both AGY and DSH, choose one condition for `memory_write`. To create a note, set `expectAbsent=true` and `id=note.name` and omit `base`. To update a note, call `memory_read` in the current session, pass the returned `revision` as `base`, and omit `expectAbsent`.
 - AGY Desktop and CLI share `~/.gemini/cuenib/`:
   - `global/`: personal preferences
   - `projects/<project-id>/`: project memories isolated by canonical workspace path, including separate subdirectories and worktrees
@@ -50,7 +53,9 @@ The two packaging scripts produce mutually exclusive archives (`dist/cuenib-wind
 
 ## Maintaining memories
 
-On the first catalog delivery in a new session, even an empty catalog reminds the agent to check for lasting user conventions before starting work and to include a final check for verified lessons in multi-step task lists. DSH supports `standard`, `ptc`, `minimal`, and `cordis` (`chat` keeps the host allowlist): deliveries are wrapped in `<system-reminder>` and appended at the end of step messages, `ptc` prompts show `await tools.memory_*` usage, and `minimal` attaches compact core rules when `complete: true` clears the system prompt section. Later reminders fire selectively on correction/convention signals, an 8-turn interval, or once in long tool loops rather than every step.
+On the first catalog delivery in a new session, even an empty catalog reminds the agent to check for lasting user conventions before starting work and to include a final check for verified lessons or stale notes in multi-step task lists. DSH supports `standard`, `ptc`, `minimal`, and `cordis` (`chat` keeps the host allowlist): deliveries are wrapped in `<system-reminder>` and appended at the end of step messages, `ptc` prompts show `await tools.memory_*` usage, and `minimal` attaches compact core rules when `complete: true` clears the system prompt section. Later reminders fire at most once per request on explicit corrections, checklist stage/wrap-up milestones, an 8-turn interval, or a stalled/long-loop fallback; clause-scoped no-save requests (e.g. "Do not save this result to memory"), read-only, or one-off requests suppress optional save reminders for the turn, and successful mutations apply a 5-call cooldown while muting the legacy long-loop fallback. When AGY session state cannot be written, optional reminders are skipped and temporary files cleaned up without blocking work. No stop-continuation hook is registered.
+
+In Chinese, “请记住，以后不要保存明文密码” asks the agent to remember a rule against storing plaintext passwords. “不要把这次的结果写入记忆” suppresses reminders. If AGY cannot persist that choice at turn start, Cuenib checks it again when a later call supplies the same request and saves the flag once the session state is writable.
 
 Both hosts block direct file-write and patch tools from mutating the Cuenib storage root while leaving read-only and shell tools unaffected. Conflict and precondition errors include the current revision or conflicting ID with the next step to self-correct. Diagnostics and catalog content take priority when space is limited.
 

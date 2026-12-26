@@ -13,10 +13,13 @@ Cuenib 是面向 Windows x64 的本地长期记忆插件，支持 Antigravity（
 
 目标是让 Agent 在新会话中延续个人偏好、项目约定和经过验证的经验，减少重复纠正。每条记忆由名称、摘要和 Markdown 正文组成。先看目录（16 KiB 有界分页），需要时再按需读取正文。
 
+[v0.3.1 发布前实测](docs/validation/2026-12-26-task-memory-windows.md)覆盖两端各四轮会话。AGY 在新会话采用了纠正后的标题。DSH 首轮漏存标题，补充约定后，新会话同时采用了虚拟环境、标题和未验证项三项要求。本轮未覆盖 DSH 全部模式。
+
 ## 入口、工具与存储
 
-- AGY 通过 `cuenib hook` 处理 `PreInvocation` 和 `PreToolUse` 事件，通过 `cuenib mcp` 启动 MCP 服务。两个入口共用插件自带的 `cuenib.exe`（无需 Node 或 Rust 运行时；目标 Windows 需常见的 `VCRUNTIME140.dll`）。
+- AGY 通过 `cuenib hook` 处理 `PreInvocation`、`PreToolUse` 和精确匹配 `^update_steps$` 的 `PostToolUse` 事件（只读观察任务清单，输出空对象 `{}`），通过 `cuenib mcp` 启动 MCP 服务。两个入口共用插件自带的 `cuenib.exe`（无需 Node 或 Rust 运行时；目标 Windows 需常见的 `VCRUNTIME140.dll`）。
 - 提供的 MCP 工具：`memory_list`、`memory_read`、`memory_write`、`memory_forget`、`memory_restore`。
+- AGY 和 DSH 的 `memory_write` 需二选一。新建时设置 `expectAbsent=true` 和 `id=note.name`，省略 `base`。更新时先在当前会话用 `memory_read` 读取原条目，将返回的 `revision` 作为 `base`，省略 `expectAbsent`。
 - AGY Desktop 和 CLI 共用 `~/.gemini/cuenib/`：
   - `global/`：个人通用偏好
   - `projects/<项目标识>/`：按规范化后的完整工作区路径隔离，子目录和不同工作树各自独立
@@ -50,7 +53,9 @@ node --test tests/dsh/*.test.mjs
 
 ## 记忆维护建议
 
-新会话首次投递目录时，即使没有记忆，也会提醒 Agent 在开工前识别用户明确提出的长期约定，并在多步/长任务清单收尾时检查有无值得复用的已验证经验。DSH 支持 `standard`、`ptc`、`minimal`、`cordis` 四种模式（`chat` 遵循宿主白名单）：目录和提醒使用 `<system-reminder>` 追加到消息末尾，`ptc` 模式提示 `await tools.memory_*` 调用方式，`minimal` 清空系统规则时自动在首轮目录附带精简核心准则。后续轮次按信号词、间隔或长循环单次触发轻提醒，不会在普通问答或工具中间步骤反复刷屏。
+新会话首次投递目录时，即使没有记忆，也会提醒 Agent 在开工前识别用户明确提出的长期约定，并在多步/长任务清单收尾时检查有无值得复用的已验证经验或已失效旧记忆。DSH 支持 `standard`、`ptc`、`minimal`、`cordis` 四种模式（`chat` 遵循宿主白名单）：目录和提醒使用 `<system-reminder>` 追加到消息末尾，`ptc` 模式提示 `await tools.memory_*` 调用方式，`minimal` 清空系统规则时自动在首轮目录附带精简核心准则。后续轮次按明确纠正、任务清单阶段完成/全部完成、跨轮 8 轮间隔或无进展停滞兜底单次触发一句轻提醒；短句级禁止保存（如“不要把这次的结果写入记忆”）、只读或仅本次要求会整轮抑制可选保存提醒，成功写入/遗忘/恢复后冷却 5 次调用并静音旧长循环兜底。AGY 会话状态不可写时自动放弃可选提醒并清理临时文件，不阻断业务任务。不注册结束续跑，也不会在普通问答或工具中间步骤反复刷屏。
+
+例如，“请记住，以后不要保存明文密码”可触发约定检查，“不要把这次的结果写入记忆”会抑制提醒。若 AGY 在轮次开始时无法保存禁存标记，后续调用仍提供本轮输入时，插件会重新核对并在恢复可写后保存标记。
 
 插件通过 AGY `PreToolUse` 与 DSH `tools/pre-execute` 硬拦截文件写入/补丁类工具直接修改记忆库目录（放行只读和 Shell 工具）；报错信息会附带版本或冲突 ID 及下一步修复指引。目录异常或空间不足时，优先保留诊断和目录内容。
 
