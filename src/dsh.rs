@@ -229,7 +229,7 @@ fn handle_request(raw: &str) -> Result<Value> {
             let _session_lock = SessionLock::acquire(&root, &session)?;
             let project = resolve_scope_project(scope.cwd.as_deref())?;
             let ctx = Context { session, project };
-            let scan = crate::catalog::scan_with_diagnostics(&ctx, false)?;
+            let scan = crate::catalog::scan_for_delivery(&ctx)?;
             let (message, delivery_id) = crate::session::plan_dsh_delivery(
                 &ctx,
                 &scan.entries,

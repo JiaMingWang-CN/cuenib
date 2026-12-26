@@ -285,34 +285,171 @@ pub fn body_hash(body: &str) -> String {
     sha256_hex(body.trim_end().as_bytes())
 }
 
-fn load_meta_cache(dir: &Path) -> MetaCache {
-    let path = dir.join(".meta.json");
-    if is_reparse_point(&path) {
-        return MetaCache::default();
-    }
-    fs::read(&path)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
+pub(crate) enum MetaLoadState {
+    Loaded(MetaCache),
+    Missing,
+    Corrupt,
+    Unreadable(String),
 }
 
-pub fn save_meta_cache(dir: &Path, cache: &MetaCache) {
+pub(crate) fn load_meta_cache_checked(dir: &Path) -> Result<MetaLoadState> {
     let path = dir.join(".meta.json");
-    let Ok(bytes) = serde_json::to_vec_pretty(cache) else {
-        return;
-    };
-    let tmp = dir.join(format!(".meta.tmp.{}", std::process::id()));
-    if fs::write(&tmp, bytes).is_ok() {
-        let _ = fs::rename(&tmp, &path);
-        let _ = fs::remove_file(&tmp);
+    if is_reparse_point(&path) {
+        return Err(CuenibError::scope_denied(
+            "meta cache cannot be a reparse point",
+        ));
     }
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(MetaLoadState::Missing);
+        }
+        Err(err) => return Ok(MetaLoadState::Unreadable(err.to_string())),
+    };
+    if !meta.is_file() {
+        return Err(CuenibError::unsafe_replace(
+            "meta cache is not a regular file",
+        ));
+    }
+    let bytes = match crate::windows::read_instance(&path) {
+        Ok((b, _)) => b,
+        Err(err) if err.code == "SCOPE_DENIED" || err.code == "UNSAFE_REPLACE" => return Err(err),
+        Err(err) => return Ok(MetaLoadState::Unreadable(err.message)),
+    };
+    match serde_json::from_slice::<MetaCache>(&bytes) {
+        Ok(cache) => Ok(MetaLoadState::Loaded(cache)),
+        Err(_) => Ok(MetaLoadState::Corrupt),
+    }
+}
+
+pub fn save_meta_cache(dir: &Path, cache: &MetaCache) -> Result<()> {
+    let path = dir.join(".meta.json");
+    let bytes = serde_json::to_vec_pretty(cache)
+        .map_err(|_| CuenibError::io("failed to serialize meta cache"))?;
+    crate::windows::write_safe_replace(dir, &path, &bytes)
+}
+
+/// Phase-2 cache maintenance executed AFTER releasing any shared lock.
+/// Acquires at most one non-blocking exclusive lock, re-reads the latest cache
+/// and candidate files on disk, and merges entries without overwriting concurrent updates.
+pub(crate) fn merge_meta_cache(
+    dir: &Path,
+    candidate_ids: &[String],
+    candidate_removals: &[String],
+    rebuild_all: bool,
+) -> Result<()> {
+    let Some(_ex) = crate::windows::ScopeLock::try_exclusive(dir)? else {
+        return Ok(());
+    };
+    let mut cache = match load_meta_cache_checked(dir)? {
+        MetaLoadState::Loaded(c) => c,
+        MetaLoadState::Missing | MetaLoadState::Corrupt => MetaCache::default(),
+        MetaLoadState::Unreadable(_) => return Ok(()),
+    };
+
+    let mut dirty = false;
+    let mut ids_to_check: Vec<String> = candidate_ids.to_vec();
+    if rebuild_all && let Ok(rd) = fs::read_dir(dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            if let Some(fname) = p.file_name().and_then(|n| n.to_str())
+                && !fname.starts_with('.')
+                && !fname.contains(".tx-")
+                && let Some(stem) = fname.strip_suffix(".md")
+                && is_valid_memory_id(stem)
+                && !ids_to_check.iter().any(|x| x == stem)
+            {
+                ids_to_check.push(stem.to_string());
+            }
+        }
+    }
+
+    for id in &ids_to_check {
+        let path = dir.join(format!("{id}.md"));
+        match fs::symlink_metadata(&path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if cache.entries.remove(id).is_some() {
+                    dirty = true;
+                }
+                continue;
+            }
+            Err(_) => continue,
+            Ok(_) => {}
+        }
+        if verify_contained_file(dir, &path).is_err() {
+            continue;
+        }
+        let Ok((raw, _)) = crate::windows::read_instance(&path) else {
+            continue;
+        };
+        let Ok((name, description, body)) = parse_memory_bytes(&raw) else {
+            continue;
+        };
+        if !is_valid_memory_id(&name) || name != *id {
+            continue;
+        }
+        let rev = sha256_hex(&raw);
+        let s_hash = summary_hash(&name, &description);
+        let b_hash = body_hash(&body);
+        let next = match cache.entries.get(id) {
+            Some(prev) if prev.summary_hash == s_hash && prev.body_hash != b_hash => {
+                // Preserve original baseline while summary is unchanged and body differs.
+                prev.clone()
+            }
+            Some(prev)
+                if prev.revision == rev
+                    && prev.summary_hash == s_hash
+                    && prev.body_hash == b_hash =>
+            {
+                continue;
+            }
+            _ => MetaEntry {
+                revision: rev,
+                summary_hash: s_hash,
+                body_hash: b_hash,
+            },
+        };
+        cache.entries.insert(id.clone(), next);
+        dirty = true;
+    }
+
+    for id in candidate_removals {
+        let path = dir.join(format!("{id}.md"));
+        if matches!(
+            fs::symlink_metadata(&path),
+            Err(ref err) if err.kind() == std::io::ErrorKind::NotFound
+        ) && cache.entries.remove(id).is_some()
+        {
+            dirty = true;
+        }
+    }
+
+    if dirty || rebuild_all {
+        save_meta_cache(dir, &cache)?;
+    }
+    Ok(())
 }
 
 pub fn scan(ctx: &crate::contracts::Context) -> Result<Vec<Entry>> {
     Ok(scan_with_diagnostics(ctx, false)?.entries)
 }
 
+pub fn scan_for_delivery(ctx: &crate::contracts::Context) -> Result<ScanResult> {
+    scan_internal(ctx, false, true)
+}
+
 pub fn scan_with_diagnostics(ctx: &crate::contracts::Context, trash: bool) -> Result<ScanResult> {
+    scan_internal(ctx, trash, false)
+}
+
+fn scan_internal(
+    ctx: &crate::contracts::Context,
+    trash: bool,
+    for_delivery: bool,
+) -> Result<ScanResult> {
     let root = ensure_root_initialized()?;
     let session = load_session_state(&root, &ctx.session);
     let mut entries = Vec::new();
@@ -326,15 +463,48 @@ pub fn scan_with_diagnostics(ctx: &crate::contracts::Context, trash: bool) -> Re
 
     for scope in scopes {
         let dir = scope_dir(&root, ctx.project.as_deref(), scope)?;
+        if !dir.exists() {
+            continue;
+        }
+        let lock_opt = crate::windows::ScopeLock::shared(&dir)?;
+        if scope == Scope::Project
+            && let Some(path) = ctx.project.as_deref()
+        {
+            crate::scope::verify_project_dir(&dir, path)?;
+        }
+        let had_shared_lock = lock_opt.is_some();
+        if !had_shared_lock {
+            if for_delivery {
+                return Err(CuenibError::io(
+                    "scope is read-only without a lock file; cannot guarantee consistent catalog snapshot",
+                ));
+            }
+            diagnostics.push(ScanDiagnostic {
+                scope,
+                file: ".lock".to_string(),
+                code: "UNLOCKED_READ",
+                message:
+                    "directory is read-only without .lock; concurrent consistency is not guaranteed"
+                        .to_string(),
+            });
+        }
+
         let target_dir = if trash {
             dir.join(".trash")
         } else {
             dir.clone()
         };
         if !target_dir.exists() {
+            drop(lock_opt);
             continue;
         }
         if is_reparse_point(&target_dir) {
+            drop(lock_opt);
+            if for_delivery {
+                return Err(CuenibError::io(
+                    "scope directory is a reparse point; cannot guarantee consistent catalog snapshot",
+                ));
+            }
             diagnostics.push(ScanDiagnostic {
                 scope,
                 file: target_dir
@@ -348,16 +518,42 @@ pub fn scan_with_diagnostics(ctx: &crate::contracts::Context, trash: bool) -> Re
             continue;
         }
 
-        let mut meta_cache = if trash {
-            MetaCache::default()
+        let meta_state = if trash {
+            MetaLoadState::Missing
         } else {
-            load_meta_cache(&dir)
+            load_meta_cache_checked(&dir)?
+        };
+        let loaded_meta = match &meta_state {
+            MetaLoadState::Loaded(cache) => Some(cache),
+            _ => None,
         };
         let mut seen_lower = HashSet::new();
-        let mut next_meta = MetaCache::default();
+        let mut seen_ids = HashSet::new();
+        let mut errored_ids = HashSet::new();
+        let mut candidate_ids = Vec::new();
+        let mut scope_entry_count = 0usize;
 
-        let Ok(read_dir) = fs::read_dir(&target_dir) else {
-            continue;
+        let read_dir = match fs::read_dir(&target_dir) {
+            Ok(rd) => rd,
+            Err(err) => {
+                drop(lock_opt);
+                if for_delivery {
+                    return Err(CuenibError::io(format!(
+                        "failed to read scope directory: {err}"
+                    )));
+                }
+                diagnostics.push(ScanDiagnostic {
+                    scope,
+                    file: target_dir
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    code: "IO_ERROR",
+                    message: "failed to read scope directory".to_string(),
+                });
+                continue;
+            }
         };
 
         let mut paths: Vec<PathBuf> = read_dir.flatten().map(|e| e.path()).collect();
@@ -372,6 +568,9 @@ pub fn scan_with_diagnostics(ctx: &crate::contracts::Context, trash: bool) -> Re
                 continue;
             }
             if is_reparse_point(&path) {
+                if let Some(stem) = file_name.strip_suffix(".md") {
+                    errored_ids.insert(stem.to_string());
+                }
                 diagnostics.push(ScanDiagnostic {
                     scope,
                     file: file_name.to_string(),
@@ -391,6 +590,7 @@ pub fn scan_with_diagnostics(ctx: &crate::contracts::Context, trash: bool) -> Re
                 continue;
             }
             if verify_contained_file(&target_dir, &path).is_err() {
+                errored_ids.insert(stem.to_string());
                 diagnostics.push(ScanDiagnostic {
                     scope,
                     file: file_name.to_string(),
@@ -400,6 +600,7 @@ pub fn scan_with_diagnostics(ctx: &crate::contracts::Context, trash: bool) -> Re
                 continue;
             }
             if !is_valid_memory_id(stem) {
+                errored_ids.insert(stem.to_string());
                 diagnostics.push(ScanDiagnostic {
                     scope,
                     file: file_name.to_string(),
@@ -410,6 +611,7 @@ pub fn scan_with_diagnostics(ctx: &crate::contracts::Context, trash: bool) -> Re
             }
             let lower = stem.to_ascii_lowercase();
             if !seen_lower.insert(lower) {
+                errored_ids.insert(stem.to_string());
                 diagnostics.push(ScanDiagnostic {
                     scope,
                     file: file_name.to_string(),
@@ -422,6 +624,13 @@ pub fn scan_with_diagnostics(ctx: &crate::contracts::Context, trash: bool) -> Re
             let (raw, instance) = match crate::windows::read_instance(&path) {
                 Ok(b) => b,
                 Err(_) => {
+                    if for_delivery {
+                        drop(lock_opt);
+                        return Err(CuenibError::io(format!(
+                            "failed to read memory file '{file_name}' during catalog scan"
+                        )));
+                    }
+                    errored_ids.insert(stem.to_string());
                     diagnostics.push(ScanDiagnostic {
                         scope,
                         file: file_name.to_string(),
@@ -435,6 +644,7 @@ pub fn scan_with_diagnostics(ctx: &crate::contracts::Context, trash: bool) -> Re
             let (name, description, body) = match parse_memory_bytes(&raw) {
                 Ok(v) => v,
                 Err(err) => {
+                    errored_ids.insert(stem.to_string());
                     diagnostics.push(ScanDiagnostic {
                         scope,
                         file: file_name.to_string(),
@@ -446,6 +656,7 @@ pub fn scan_with_diagnostics(ctx: &crate::contracts::Context, trash: bool) -> Re
             };
 
             if !is_valid_memory_id(&name) || (!trash && stem != name) {
+                errored_ids.insert(stem.to_string());
                 diagnostics.push(ScanDiagnostic {
                     scope,
                     file: file_name.to_string(),
@@ -458,7 +669,7 @@ pub fn scan_with_diagnostics(ctx: &crate::contracts::Context, trash: bool) -> Re
             let b_hash = body_hash(&body);
             let summary_stale = if trash {
                 false
-            } else if let Some(prev) = meta_cache.entries.get(stem) {
+            } else if let Some(prev) = loaded_meta.and_then(|c| c.entries.get(stem)) {
                 prev.summary_hash == s_hash && prev.body_hash != b_hash
             } else {
                 false
@@ -475,21 +686,19 @@ pub fn scan_with_diagnostics(ctx: &crate::contracts::Context, trash: bool) -> Re
             };
 
             if !trash {
-                let record_meta = match meta_cache.entries.get(stem) {
-                    Some(prev) if prev.summary_hash == s_hash && prev.body_hash != b_hash => {
-                        // Preserve original baseline so summaryStale stays true until summary updates
-                        // or body reverts to baseline.
-                        prev.clone()
-                    }
-                    _ => MetaEntry {
-                        revision: revision.clone(),
-                        summary_hash: s_hash,
-                        body_hash: b_hash,
+                seen_ids.insert(stem.to_string());
+                match loaded_meta {
+                    Some(cache) => match cache.entries.get(stem) {
+                        Some(prev) if prev.summary_hash == s_hash => {
+                            // Exact hit or body-only edit: keep baseline untouched (zero write).
+                        }
+                        _ => candidate_ids.push(stem.to_string()),
                     },
-                };
-                next_meta.entries.insert(stem.to_string(), record_meta);
+                    None => candidate_ids.push(stem.to_string()),
+                }
             }
 
+            scope_entry_count += 1;
             entries.push(Entry {
                 scope,
                 id: stem.to_string(),
@@ -502,10 +711,55 @@ pub fn scan_with_diagnostics(ctx: &crate::contracts::Context, trash: bool) -> Re
             });
         }
 
-        if !trash && !next_meta.entries.is_empty() {
-            // Only overwrite cache if something changed or cache was missing/corrupt.
-            meta_cache.entries = next_meta.entries;
-            save_meta_cache(&dir, &meta_cache);
+        let mut candidate_removals = Vec::new();
+        if !trash && let Some(cache) = loaded_meta {
+            for cached_id in cache.entries.keys() {
+                if !seen_ids.contains(cached_id) && !errored_ids.contains(cached_id) {
+                    candidate_removals.push(cached_id.clone());
+                }
+            }
+        }
+
+        if !for_delivery && !trash {
+            match &meta_state {
+                MetaLoadState::Corrupt => {
+                    diagnostics.push(ScanDiagnostic {
+                        scope,
+                        file: ".meta.json".to_string(),
+                        code: "META_UNAVAILABLE",
+                        message: "meta cache is corrupt; summaryStale could not be verified and baseline will be rebuilt".to_string(),
+                    });
+                }
+                MetaLoadState::Unreadable(reason) => {
+                    diagnostics.push(ScanDiagnostic {
+                        scope,
+                        file: ".meta.json".to_string(),
+                        code: "META_UNAVAILABLE",
+                        message: format!("meta cache is unreadable ({reason}); summaryStale could not be verified"),
+                    });
+                }
+                MetaLoadState::Missing if scope_entry_count > 0 => {
+                    diagnostics.push(ScanDiagnostic {
+                        scope,
+                        file: ".meta.json".to_string(),
+                        code: "META_UNAVAILABLE",
+                        message: "meta cache is missing; summaryStale could not be verified and baseline will be built".to_string(),
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        // Always release the shared lock BEFORE attempting Phase-2 cache maintenance.
+        drop(lock_opt);
+
+        let rebuild_all = matches!(meta_state, MetaLoadState::Missing | MetaLoadState::Corrupt);
+        let can_merge = !trash
+            && had_shared_lock
+            && !matches!(meta_state, MetaLoadState::Unreadable(_))
+            && (!candidate_ids.is_empty() || !candidate_removals.is_empty());
+        if can_merge {
+            let _ = merge_meta_cache(&dir, &candidate_ids, &candidate_removals, rebuild_all);
         }
     }
 
@@ -536,6 +790,32 @@ pub fn read_inner(
     }
     let root = ensure_root_initialized()?;
     let dir = scope_dir(&root, ctx.project.as_deref(), item.scope)?;
+    if !dir.exists() {
+        if item.scope == Scope::Project {
+            let session = load_session_state(&root, &ctx.session);
+            if session.project.is_some() && session.project != ctx.project {
+                return Err(CuenibError::scope_denied(
+                    "workspace switched; reference to previous project memory is denied",
+                ));
+            }
+        }
+        return Err(CuenibError::not_found("memory entry not found"));
+    }
+
+    let lock_opt = crate::windows::ScopeLock::shared(&dir)?;
+    if item.scope == Scope::Project
+        && let Some(path) = ctx.project.as_deref()
+    {
+        crate::scope::verify_project_dir(&dir, path)?;
+    }
+
+    let mut warnings = Vec::new();
+    if lock_opt.is_none() {
+        warnings.push(
+            "UNLOCKED_READ: directory is read-only without .lock; concurrent consistency is not guaranteed".to_string(),
+        );
+    }
+
     let target_dir = if trash {
         dir.join(".trash")
     } else {
@@ -543,6 +823,7 @@ pub fn read_inner(
     };
     let path = target_dir.join(format!("{}.md", item.id));
     if !target_dir.exists() || !path.exists() {
+        drop(lock_opt);
         if item.scope == Scope::Project {
             let session = load_session_state(&root, &ctx.session);
             if session.project.is_some() && session.project != ctx.project {
@@ -569,14 +850,42 @@ pub fn read_inner(
     let summary_stale = if trash {
         false
     } else {
-        let cache = load_meta_cache(&dir);
-        cache
-            .entries
-            .get(&item.id)
-            .is_some_and(|prev| prev.summary_hash == s_hash && prev.body_hash != b_hash)
+        match load_meta_cache_checked(&dir)? {
+            MetaLoadState::Loaded(cache) => match cache.entries.get(&item.id) {
+                Some(prev) => prev.summary_hash == s_hash && prev.body_hash != b_hash,
+                None => {
+                    warnings.push(
+                        "META_UNAVAILABLE: meta baseline missing for entry; summaryStale could not be verified".to_string(),
+                    );
+                    false
+                }
+            },
+            MetaLoadState::Missing => {
+                warnings.push(
+                    "META_UNAVAILABLE: meta cache is missing; summaryStale could not be verified"
+                        .to_string(),
+                );
+                false
+            }
+            MetaLoadState::Corrupt => {
+                warnings.push(
+                    "META_UNAVAILABLE: meta cache is corrupt; summaryStale could not be verified"
+                        .to_string(),
+                );
+                false
+            }
+            MetaLoadState::Unreadable(reason) => {
+                warnings.push(format!(
+                    "META_UNAVAILABLE: meta cache is unreadable ({reason}); summaryStale could not be verified"
+                ));
+                false
+            }
+        }
     };
 
-    // Record last read revision in session state (NO body stored).
+    // Release ScopeLock before saving session state. Caller already holds SessionLock.
+    drop(lock_opt);
+
     let mut session = load_session_state(&root, &ctx.session);
     let key = read_state_key(ctx.project.as_deref(), item.scope, &item.id, trash);
     session.last_read.insert(
@@ -601,5 +910,86 @@ pub fn read_inner(
             trash_id: if trash { Some(item.id.clone()) } else { None },
         },
         body,
+        warnings,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_meta_cache_interleaves_without_clobbering_or_resurrection() {
+        let base = std::env::temp_dir()
+            .join("cuenib-tests")
+            .join(format!("meta-merge-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let write_note = |id: &str, desc: &str, body: &str| {
+            let bytes = format_memory_bytes(id, desc, body).unwrap();
+            fs::write(base.join(format!("{id}.md")), &bytes).unwrap();
+            (sha256_hex(&bytes), summary_hash(id, desc), body_hash(body))
+        };
+
+        let (r_keep, s_keep, b_keep) = write_note("keep", "摘要 keep", "正文 keep");
+        let (r_del, s_del, b_del) = write_note("del", "摘要 del", "正文 del");
+        let mut initial = MetaCache::default();
+        initial.entries.insert(
+            "keep".to_string(),
+            MetaEntry {
+                revision: r_keep,
+                summary_hash: s_keep,
+                body_hash: b_keep,
+            },
+        );
+        initial.entries.insert(
+            "del".to_string(),
+            MetaEntry {
+                revision: r_del,
+                summary_hash: s_del,
+                body_hash: b_del,
+            },
+        );
+        save_meta_cache(&base, &initial).unwrap();
+
+        // Simulate concurrent writer between Phase 1 scan and Phase 2 merge:
+        // - deletes `del`
+        // - creates `added` and records it in .meta.json
+        // - modifies `keep` body only (external edit)
+        fs::remove_file(base.join("del.md")).unwrap();
+        let (r_add, s_add, b_add) = write_note("added", "摘要 added", "正文 added");
+        let mut concurrent = initial.clone();
+        concurrent.entries.remove("del");
+        concurrent.entries.insert(
+            "added".to_string(),
+            MetaEntry {
+                revision: r_add.clone(),
+                summary_hash: s_add,
+                body_hash: b_add,
+            },
+        );
+        save_meta_cache(&base, &concurrent).unwrap();
+        let _ = write_note("keep", "摘要 keep", "外部修改的正文");
+
+        // Stale Phase 1 candidates try to merge `keep` and remove `del`.
+        merge_meta_cache(&base, &["keep".to_string()], &["del".to_string()], false).unwrap();
+
+        let MetaLoadState::Loaded(final_cache) = load_meta_cache_checked(&base).unwrap() else {
+            panic!("expected loaded cache");
+        };
+        assert!(final_cache.entries.contains_key("added"), "new entry lost");
+        assert_eq!(final_cache.entries["added"].revision, r_add);
+        assert!(
+            !final_cache.entries.contains_key("del"),
+            "deleted entry resurrected"
+        );
+        // Body-only external edit preserved original baseline!
+        assert_eq!(
+            final_cache.entries["keep"].body_hash,
+            body_hash("正文 keep")
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

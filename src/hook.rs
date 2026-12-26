@@ -230,7 +230,7 @@ fn handle_pre_invocation(payload: &Value) -> Result<(Value, Option<(String, Pend
         session: session_id.to_string(),
         project,
     };
-    let scan = match crate::catalog::scan_with_diagnostics(&ctx, false) {
+    let scan = match crate::catalog::scan_for_delivery(&ctx) {
         Ok(scan) => scan,
         Err(err) if err.code == "IO_ERROR" => {
             return Ok((io_unavailable_notice(&err.message), None));

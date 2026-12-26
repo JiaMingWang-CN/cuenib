@@ -328,7 +328,13 @@ fn rejects_special_paths_junctions_corrupt_and_sensitive_files() {
         assert_eq!(r["code"], "INVALID_INPUT", "id {bad_id}: {r}");
     }
 
-    // Reading valid entry succeeds even with corrupt .meta.json
+    assert!(
+        list["diagnostics"]
+            .as_array()
+            .is_some_and(|d| d.iter().any(|x| x["code"] == "META_UNAVAILABLE")),
+        "expected META_UNAVAILABLE diagnostic on corrupt cache: {list}"
+    );
+    // Reading valid entry succeeds even with corrupt .meta.json (rebuilt by scan)
     let ok_read = fx.call_bound(
         "sess-r",
         &[ws],
@@ -339,4 +345,333 @@ fn rejects_special_paths_junctions_corrupt_and_sensitive_files() {
     assert_eq!(ok_read["body"], "正常正文。");
 
     let _ = fs::remove_dir(&junc);
+}
+
+#[test]
+fn reader_does_not_publish_partial_catalog() {
+    let mut fx = Fixture::new("partial-cat");
+    let ws = fx.base_dir.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+
+    // Seed both global and project entries and confirm initial catalog.
+    let g_create = fx.call_bound(
+        "s-pc",
+        std::slice::from_ref(&ws),
+        "memory_write",
+        json!({
+            "scope": "global",
+            "id": "g-note",
+            "expectAbsent": true,
+            "note": { "name": "g-note", "description": "g desc", "body": "g body" }
+        }),
+    );
+    assert_eq!(g_create["status"], "created", "{g_create}");
+    let p_create = fx.call_bound(
+        "s-pc",
+        std::slice::from_ref(&ws),
+        "memory_write",
+        json!({
+            "scope": "project",
+            "id": "p-note",
+            "expectAbsent": true,
+            "note": { "name": "p-note", "description": "p desc", "body": "p body" }
+        }),
+    );
+    assert_eq!(p_create["status"], "created", "{p_create}");
+
+    let init_hook = fx.hook(json!({
+        "hookEventName": "PreInvocation",
+        "conversationId": "s-pc",
+        "workspacePaths": [ws.to_string_lossy()],
+        "invocationNum": 0,
+        "initialNumSteps": 1
+    }));
+    let init_msg = init_hook["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap();
+    assert!(
+        init_msg.contains("g-note") && init_msg.contains("p-note"),
+        "{init_msg}"
+    );
+
+    let proj_id = resolve_project(std::slice::from_ref(&ws), None)
+        .unwrap()
+        .unwrap();
+    let proj_dir = cuenib::catalog::scope_dir(
+        &fx.root_dir(),
+        Some(&proj_id),
+        cuenib::contracts::Scope::Project,
+    )
+    .unwrap();
+    let global_dir = fx.root_dir().join("global");
+    let proj_lock_path = proj_dir.join(".lock");
+    let global_lock_path = global_dir.join(".lock");
+
+    // 1. Holding a shared lock allows another reader, while blocking writer.
+    let shared_lock = common::TestFileLock::acquire_shared(&proj_lock_path);
+    let r_ok = fx.call_bound(
+        "s-pc",
+        std::slice::from_ref(&ws),
+        "memory_read",
+        json!({ "scope": "project", "id": "p-note" }),
+    );
+    assert_eq!(r_ok["body"], "p body", "{r_ok}");
+    drop(shared_lock);
+
+    // 2. Holding exclusive lock on project causes explicit list/read IO_ERROR and auto-delivery notice.
+    let ex_lock = common::TestFileLock::acquire_exclusive(&proj_lock_path);
+    let list_err = fx.call_bound("s-pc", std::slice::from_ref(&ws), "memory_list", json!({}));
+    assert_eq!(list_err["isError"], json!(true), "{list_err}");
+    assert_eq!(list_err["code"], "IO_ERROR", "{list_err}");
+
+    let read_err = fx.call_bound(
+        "s-pc",
+        std::slice::from_ref(&ws),
+        "memory_read",
+        json!({ "scope": "project", "id": "p-note" }),
+    );
+    assert_eq!(read_err["isError"], json!(true), "{read_err}");
+    assert_eq!(read_err["code"], "IO_ERROR", "{read_err}");
+
+    let state_path = cuenib::host::session_state_path(&fx.root_dir(), "s-pc");
+    let state_before: serde_json::Value =
+        serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+
+    let (hook_opt, _elapsed) = common::run_exe_with_timeout(
+        &["hook"],
+        &fx.home_dir,
+        None,
+        &json!({
+            "hookEventName": "PreInvocation",
+            "conversationId": "s-pc",
+            "workspacePaths": [ws.to_string_lossy()],
+            "invocationNum": 0,
+            "initialNumSteps": 2
+        }),
+        std::time::Duration::from_secs(10),
+    );
+    let hook_out = hook_opt.expect("hook must exit within 10s");
+    assert!(hook_out.status.success());
+    let hook_json: serde_json::Value = serde_json::from_slice(&hook_out.stdout).unwrap();
+    let msg = hook_json["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap();
+    assert!(
+        msg.starts_with("Cuenib 记忆目录暂不可用（IO_ERROR）"),
+        "{msg}"
+    );
+    let state_after: serde_json::Value =
+        serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    assert_eq!(
+        state_after["deliveredEntries"],
+        state_before["deliveredEntries"]
+    );
+    drop(ex_lock);
+
+    // 3. Staged contention across global (~2.8s), project (~2.8s), and session (held)
+    // must still finish under 10s total due to the shared 8s request budget.
+    let key = cuenib::host::sha256_hex("s-pc-staged".as_bytes());
+    let sess_lock_path = fx
+        .root_dir()
+        .join("runtime")
+        .join("sessions")
+        .join(format!("{}.lock", &key[..32]));
+    let g_lock = common::TestFileLock::acquire_exclusive(&global_lock_path);
+    let p_lock = common::TestFileLock::acquire_exclusive(&proj_lock_path);
+    let s_lock = common::TestFileLock::acquire_exclusive(&sess_lock_path);
+
+    let g_rel = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(2600));
+        drop(g_lock);
+    });
+    let p_rel = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(5200));
+        drop(p_lock);
+    });
+    let (staged_opt, staged_elapsed) = common::run_exe_with_timeout(
+        &["hook"],
+        &fx.home_dir,
+        None,
+        &json!({
+            "hookEventName": "PreInvocation",
+            "conversationId": "s-pc-staged",
+            "workspacePaths": [ws.to_string_lossy()],
+            "invocationNum": 0,
+            "initialNumSteps": 1
+        }),
+        std::time::Duration::from_secs(10),
+    );
+    let _ = g_rel.join();
+    let _ = p_rel.join();
+    drop(s_lock);
+
+    let staged_out = staged_opt.expect("staged contention must exit within 10s");
+    assert!(staged_out.status.success());
+    assert!(
+        staged_elapsed < std::time::Duration::from_secs(10),
+        "staged elapsed too high: {staged_elapsed:?}"
+    );
+    let staged_json: serde_json::Value = serde_json::from_slice(&staged_out.stdout).unwrap();
+    let staged_msg = staged_json["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap();
+    assert!(
+        staged_msg.starts_with("Cuenib 记忆目录暂不可用（IO_ERROR）"),
+        "{staged_msg}"
+    );
+}
+
+struct AclGuard {
+    target: std::path::PathBuf,
+    rule_user: String,
+}
+
+impl Drop for AclGuard {
+    fn drop(&mut self) {
+        let _ = Command::new("icacls")
+            .args([self.target.to_str().unwrap(), "/remove:d", &self.rule_user])
+            .output();
+    }
+}
+
+#[test]
+fn readonly_never_bypasses_busy_lock() {
+    let mut fx = Fixture::new("ro-lock");
+    let ws = fx.base_dir.join("ws-uncreated");
+    fs::create_dir_all(&ws).unwrap();
+
+    // Nonexistent project scope lists empty and reads NOT_FOUND without creating dirs.
+    let list_empty = fx.call_bound("s-ro", std::slice::from_ref(&ws), "memory_list", json!({}));
+    assert_eq!(list_empty["items"], json!([]), "{list_empty}");
+    let read_missing = fx.call_bound(
+        "s-ro",
+        std::slice::from_ref(&ws),
+        "memory_read",
+        json!({ "scope": "project", "id": "nope" }),
+    );
+    assert_eq!(read_missing["code"], "NOT_FOUND", "{read_missing}");
+    let projects_dir = fx.root_dir().join("projects");
+    let proj_count = fs::read_dir(&projects_dir)
+        .map(|rd| rd.flatten().count())
+        .unwrap_or(0);
+    assert_eq!(proj_count, 0, "read must not create project directory");
+
+    let global_dir = fx.root_dir().join("global");
+    let created = fx.call_bound(
+        "s-ro",
+        std::slice::from_ref(&ws),
+        "memory_write",
+        json!({
+            "scope": "global",
+            "id": "ro-item",
+            "expectAbsent": true,
+            "note": { "name": "ro-item", "description": "desc", "body": "body" }
+        }),
+    );
+    assert_eq!(created["status"], "created", "{created}");
+
+    let whoami = Command::new("whoami").output().expect("whoami");
+    let user = String::from_utf8_lossy(&whoami.stdout).trim().to_string();
+    let lock_path = global_dir.join(".lock");
+
+    // 1. Existing readable .lock in a dir denying file creation still supports shared read.
+    let acl_dir = AclGuard {
+        target: global_dir.clone(),
+        rule_user: user.clone(),
+    };
+    let deny_dir = Command::new("icacls")
+        .args([
+            global_dir.to_str().unwrap(),
+            "/deny",
+            &format!("{user}:(WD,AD)"),
+        ])
+        .output()
+        .expect("icacls deny dir");
+    assert!(deny_dir.status.success(), "{deny_dir:?}");
+
+    let r_with_lock = fx.call_bound(
+        "s-ro",
+        std::slice::from_ref(&ws),
+        "memory_read",
+        json!({ "scope": "global", "id": "ro-item" }),
+    );
+    assert_eq!(r_with_lock["body"], "body", "{r_with_lock}");
+    assert!(
+        r_with_lock.get("warnings").is_none(),
+        "readable .lock should not emit UNLOCKED_READ: {r_with_lock}"
+    );
+    drop(acl_dir);
+
+    // 2. Absent .lock in a dir denying creation -> explicit emits UNLOCKED_READ, auto-delivery degrades.
+    let _ = fs::remove_file(&lock_path);
+    let acl_dir2 = AclGuard {
+        target: global_dir.clone(),
+        rule_user: user.clone(),
+    };
+    let deny_dir2 = Command::new("icacls")
+        .args([
+            global_dir.to_str().unwrap(),
+            "/deny",
+            &format!("{user}:(WD,AD)"),
+        ])
+        .output()
+        .expect("icacls deny dir2");
+    assert!(deny_dir2.status.success(), "{deny_dir2:?}");
+
+    let list_ro = fx.call_bound("s-ro", std::slice::from_ref(&ws), "memory_list", json!({}));
+    assert!(
+        list_ro["diagnostics"]
+            .as_array()
+            .is_some_and(|d| d.iter().any(|x| x["code"] == "UNLOCKED_READ")),
+        "expected UNLOCKED_READ diagnostic: {list_ro}"
+    );
+    let read_ro = fx.call_bound(
+        "s-ro",
+        std::slice::from_ref(&ws),
+        "memory_read",
+        json!({ "scope": "global", "id": "ro-item" }),
+    );
+    assert_eq!(read_ro["body"], "body", "{read_ro}");
+    assert!(
+        read_ro["warnings"].as_array().is_some_and(|w| w
+            .iter()
+            .any(|x| x.as_str().unwrap_or("").starts_with("UNLOCKED_READ"))),
+        "expected UNLOCKED_READ warning: {read_ro}"
+    );
+
+    let hook_ro = fx.hook(json!({
+        "hookEventName": "PreInvocation",
+        "conversationId": "s-ro-auto",
+        "workspacePaths": [ws.to_string_lossy()],
+        "invocationNum": 0
+    }));
+    let hook_msg = hook_ro["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap();
+    assert!(
+        hook_msg.starts_with("Cuenib 记忆目录暂不可用（IO_ERROR）"),
+        "{hook_msg}"
+    );
+    drop(acl_dir2);
+
+    // 3. Existing unreadable .lock must NEVER be bypassed!
+    let _ = fs::write(&lock_path, b"");
+    let acl_lock = AclGuard {
+        target: lock_path.clone(),
+        rule_user: user.clone(),
+    };
+    let deny_lock = Command::new("icacls")
+        .args([
+            lock_path.to_str().unwrap(),
+            "/deny",
+            &format!("{user}:(R,W)"),
+        ])
+        .output()
+        .expect("icacls deny lock");
+    assert!(deny_lock.status.success(), "{deny_lock:?}");
+
+    let list_denied = fx.call_bound("s-ro", std::slice::from_ref(&ws), "memory_list", json!({}));
+    assert_eq!(list_denied["isError"], json!(true), "{list_denied}");
+    assert_eq!(list_denied["code"], "IO_ERROR", "{list_denied}");
+    drop(acl_lock);
 }

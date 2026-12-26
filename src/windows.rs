@@ -9,16 +9,17 @@ use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, ERROR_LOCK_VIOLATION, GENERIC_READ,
-    GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS,
+    ERROR_FILE_NOT_FOUND, ERROR_LOCK_VIOLATION, ERROR_WRITE_PROTECT, GENERIC_READ, GENERIC_WRITE,
+    GetLastError, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_BEGIN, FILE_DISPOSITION_INFO, FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfo,
     FlushFileBuffers, GetFileInformationByHandle, GetFinalPathNameByHandleW,
-    LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, MoveFileExW, OPEN_ALWAYS,
-    OPEN_EXISTING, ReadFile, SetEndOfFile, SetFileInformationByHandle, SetFilePointerEx,
-    UnlockFileEx, VOLUME_NAME_DOS, WriteFile,
+    LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, MOVEFILE_REPLACE_EXISTING,
+    MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_ALWAYS, OPEN_EXISTING, ReadFile, SetEndOfFile,
+    SetFileInformationByHandle, SetFilePointerEx, UnlockFileEx, VOLUME_NAME_DOS, WriteFile,
 };
 use windows_sys::Win32::System::IO::OVERLAPPED;
 
@@ -353,11 +354,179 @@ impl ScopeLock {
             if handle == INVALID_HANDLE_VALUE {
                 return Err(CuenibError::io("failed to open scope lock file"));
             }
+            if let Err(err) = validate_handle_safety(scope_dir, handle) {
+                CloseHandle(handle);
+                return Err(err);
+            }
             if let Err(err) = lock_file_bounded(handle, LOCKFILE_EXCLUSIVE_LOCK, "scope lock") {
                 CloseHandle(handle);
                 return Err(err);
             }
             Ok(Self { handle })
+        }
+    }
+
+    /// Acquires a shared read lock on an already-existing `scope_dir`.
+    /// Returns `Ok(None)` ONLY when the directory is confirmed read-only and no `.lock` exists.
+    /// Never creates `scope_dir`.
+    pub fn shared(scope_dir: &Path) -> Result<Option<Self>> {
+        let lock_path = scope_dir.join(".lock");
+        if crate::catalog::is_reparse_point(scope_dir)
+            || crate::catalog::is_reparse_point(&lock_path)
+        {
+            return Err(CuenibError::scope_denied("cannot lock a linked scope"));
+        }
+        let wide = to_wide_null(&lock_path);
+        unsafe {
+            // Step 1: prefer read-only open for an existing lock file.
+            let handle = CreateFileW(
+                wide.as_ptr(),
+                GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                std::ptr::null_mut(),
+            );
+            if handle != INVALID_HANDLE_VALUE {
+                if let Err(err) = validate_handle_safety(scope_dir, handle) {
+                    CloseHandle(handle);
+                    return Err(err);
+                }
+                if let Err(err) = lock_file_bounded(handle, 0, "shared scope lock") {
+                    CloseHandle(handle);
+                    return Err(err);
+                }
+                return Ok(Some(Self { handle }));
+            }
+
+            let err = GetLastError();
+            if err != ERROR_FILE_NOT_FOUND {
+                return Err(CuenibError::io(format!(
+                    "failed to open existing scope lock file (win32 {err})"
+                )));
+            }
+
+            // Step 2: lock file does not exist; try creating it with RW access.
+            let handle = CreateFileW(
+                wide.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null(),
+                OPEN_ALWAYS,
+                FILE_ATTRIBUTE_NORMAL,
+                std::ptr::null_mut(),
+            );
+            if handle != INVALID_HANDLE_VALUE {
+                if let Err(err) = validate_handle_safety(scope_dir, handle) {
+                    CloseHandle(handle);
+                    return Err(err);
+                }
+                if let Err(err) = lock_file_bounded(handle, 0, "shared scope lock") {
+                    CloseHandle(handle);
+                    return Err(err);
+                }
+                return Ok(Some(Self { handle }));
+            }
+
+            let create_err = GetLastError();
+            if create_err == ERROR_ACCESS_DENIED || create_err == ERROR_WRITE_PROTECT {
+                // Re-check whether a concurrent process just created `.lock`.
+                if fs::symlink_metadata(&lock_path).is_ok() {
+                    if crate::catalog::is_reparse_point(&lock_path) {
+                        return Err(CuenibError::scope_denied("cannot lock a linked scope"));
+                    }
+                    let retry = CreateFileW(
+                        wide.as_ptr(),
+                        GENERIC_READ,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE,
+                        std::ptr::null(),
+                        OPEN_EXISTING,
+                        FILE_ATTRIBUTE_NORMAL,
+                        std::ptr::null_mut(),
+                    );
+                    if retry == INVALID_HANDLE_VALUE {
+                        return Err(CuenibError::io(format!(
+                            "scope lock exists but cannot be opened (win32 {})",
+                            GetLastError()
+                        )));
+                    }
+                    if let Err(err) = validate_handle_safety(scope_dir, retry) {
+                        CloseHandle(retry);
+                        return Err(err);
+                    }
+                    if let Err(err) = lock_file_bounded(retry, 0, "shared scope lock") {
+                        CloseHandle(retry);
+                        return Err(err);
+                    }
+                    return Ok(Some(Self { handle: retry }));
+                }
+                // Confirmed absent in a read-only directory.
+                return Ok(None);
+            }
+
+            Err(CuenibError::io(format!(
+                "failed to create scope lock file (win32 {create_err})"
+            )))
+        }
+    }
+
+    /// Single non-blocking attempt to acquire an exclusive lock for cache maintenance.
+    /// Returns `Ok(None)` immediately when busy, read-only, or out of lock budget.
+    pub fn try_exclusive(scope_dir: &Path) -> Result<Option<Self>> {
+        if remaining_budget_ms() == Some(0) {
+            return Ok(None);
+        }
+        let lock_path = scope_dir.join(".lock");
+        if crate::catalog::is_reparse_point(scope_dir)
+            || crate::catalog::is_reparse_point(&lock_path)
+        {
+            return Err(CuenibError::scope_denied("cannot lock a linked scope"));
+        }
+        let wide = to_wide_null(&lock_path);
+        unsafe {
+            let handle = CreateFileW(
+                wide.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null(),
+                OPEN_ALWAYS,
+                FILE_ATTRIBUTE_NORMAL,
+                std::ptr::null_mut(),
+            );
+            if handle == INVALID_HANDLE_VALUE {
+                let err = GetLastError();
+                if err == ERROR_ACCESS_DENIED || err == ERROR_WRITE_PROTECT {
+                    return Ok(None);
+                }
+                return Err(CuenibError::io(format!(
+                    "failed to open scope lock file (win32 {err})"
+                )));
+            }
+            if let Err(err) = validate_handle_safety(scope_dir, handle) {
+                CloseHandle(handle);
+                return Err(err);
+            }
+            let mut overlapped: OVERLAPPED = std::mem::zeroed();
+            let ok = LockFileEx(
+                handle,
+                LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                0,
+                u32::MAX,
+                u32::MAX,
+                &mut overlapped,
+            );
+            if ok != 0 {
+                return Ok(Some(Self { handle }));
+            }
+            let code = GetLastError();
+            CloseHandle(handle);
+            if code == ERROR_LOCK_VIOLATION {
+                return Ok(None);
+            }
+            Err(CuenibError::io(format!(
+                "failed to try exclusive scope lock (win32 {code})"
+            )))
         }
     }
 }
@@ -558,6 +727,107 @@ pub(crate) fn move_exclusive(source: &Path, target: &Path) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// Validates that an existing regular file at `target` is not a reparse point,
+/// not hard-linked, and resolves inside `dir`.
+pub(crate) fn verify_existing_file_safe(dir: &Path, target: &Path) -> Result<()> {
+    if crate::catalog::is_reparse_point(dir) || crate::catalog::is_reparse_point(target) {
+        return Err(CuenibError::scope_denied(
+            "reparse points are not permitted",
+        ));
+    }
+    let meta = match fs::symlink_metadata(target) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(CuenibError::io(format!(
+                "failed to inspect target metadata: {err}"
+            )));
+        }
+    };
+    if !meta.is_file() {
+        return Err(CuenibError::unsafe_replace(
+            "target path is not a regular file",
+        ));
+    }
+    let wide = to_wide_null(target);
+    unsafe {
+        let handle = CreateFileW(
+            wide.as_ptr(),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        );
+        if handle == INVALID_HANDLE_VALUE {
+            let code = GetLastError();
+            return Err(CuenibError::io(format!(
+                "failed to inspect target handle (win32 {code})"
+            )));
+        }
+        let res = validate_handle_safety(dir, handle);
+        CloseHandle(handle);
+        res
+    }
+}
+
+/// Atomically replaces `target` inside `dir` via an exclusively created, flushed
+/// temp file. Refuses to replace reparse points, hard links, or paths outside `dir`.
+pub(crate) fn write_safe_replace(dir: &Path, target: &Path, bytes: &[u8]) -> Result<()> {
+    if crate::catalog::is_reparse_point(dir) || crate::catalog::is_reparse_point(target) {
+        return Err(CuenibError::scope_denied(
+            "reparse points are not permitted",
+        ));
+    }
+    let exists = match fs::symlink_metadata(target) {
+        Ok(_) => {
+            verify_existing_file_safe(dir, target)?;
+            true
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => {
+            return Err(CuenibError::io(format!(
+                "failed to inspect replace target: {err}"
+            )));
+        }
+    };
+
+    let nonce = random_hex(8)?;
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let tmp = dir.join(format!("{file_name}.tmp-{nonce}"));
+    write_and_fsync(&tmp, bytes)?;
+
+    let res = if exists {
+        let src_w = to_wide_null(&tmp);
+        let dst_w = to_wide_null(target);
+        let ok = unsafe {
+            MoveFileExW(
+                src_w.as_ptr(),
+                dst_w.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok == 0 {
+            let code = unsafe { GetLastError() };
+            Err(CuenibError::io(format!(
+                "safe replace failed (win32 {code})"
+            )))
+        } else {
+            Ok(())
+        }
+    } else {
+        move_exclusive(&tmp, target)
+    };
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res
 }
 
 /// Safely updates an existing file while holding a `FILE_SHARE_READ` handle:

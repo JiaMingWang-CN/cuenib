@@ -1,10 +1,12 @@
 use crate::catalog::{
-    MetaCache, MetaEntry, body_hash, contains_sensitive_content, format_memory_bytes,
-    has_dangerous_control_markers, is_valid_memory_id, parse_memory_bytes, read_state_key,
-    save_meta_cache, scope_dir, summary_hash,
+    MetaCache, MetaEntry, MetaLoadState, body_hash, contains_sensitive_content,
+    format_memory_bytes, has_dangerous_control_markers, is_valid_memory_id,
+    load_meta_cache_checked, parse_memory_bytes, read_state_key, save_meta_cache, scope_dir,
+    summary_hash,
 };
 use crate::contracts::{
-    Context, CuenibError, Entry, Forget, Removal, Restore, Result, Write, WriteResult,
+    Context, CuenibError, Entry, Forget, Removal, Restore, RestoreResult, Result, Write,
+    WriteResult,
 };
 use crate::host::{
     ReadStamp, ensure_root_initialized, load_session_state, now_epoch_secs, random_hex,
@@ -52,12 +54,33 @@ fn validate_note(note: &crate::contracts::Note) -> Result<()> {
     Ok(())
 }
 
-fn update_meta_entry(dir: &Path, id: &str, revision: &str, name: &str, desc: &str, body: &str) {
-    let meta_path = dir.join(".meta.json");
-    let mut cache: MetaCache = fs::read(&meta_path)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
+fn update_meta_entry(
+    dir: &Path,
+    remove_id: Option<&str>,
+    id: &str,
+    revision: &str,
+    name: &str,
+    desc: &str,
+    body: &str,
+) -> Option<String> {
+    let mut cache = match load_meta_cache_checked(dir) {
+        Ok(MetaLoadState::Loaded(c)) => c,
+        Ok(MetaLoadState::Missing | MetaLoadState::Corrupt) => MetaCache::default(),
+        Ok(MetaLoadState::Unreadable(reason)) => {
+            return Some(format!(
+                "META_NOT_SYNCED: memory change was committed and verified; do not retry the operation. Meta cache could not be read ({reason})."
+            ));
+        }
+        Err(err) => {
+            return Some(format!(
+                "META_NOT_SYNCED: memory change was committed and verified; do not retry the operation. Meta cache check failed ({}).",
+                err.message
+            ));
+        }
+    };
+    if let Some(old_id) = remove_id {
+        cache.entries.remove(old_id);
+    }
     cache.entries.insert(
         id.to_string(),
         MetaEntry {
@@ -66,7 +89,13 @@ fn update_meta_entry(dir: &Path, id: &str, revision: &str, name: &str, desc: &st
             body_hash: body_hash(body),
         },
     );
-    save_meta_cache(dir, &cache);
+    match save_meta_cache(dir, &cache) {
+        Ok(()) => None,
+        Err(err) => Some(format!(
+            "META_NOT_SYNCED: memory change was committed and verified; do not retry the operation. Meta cache was not updated ({}).",
+            err.message
+        )),
+    }
 }
 
 pub fn write(ctx: &Context, input: Write) -> Result<WriteResult> {
@@ -110,6 +139,7 @@ where
         crate::scope::verify_project_dir(&dir, path)?;
     }
     let _ = recover_orphaned_tx(&dir);
+    crate::windows::verify_existing_file_safe(&dir, &dir.join(".meta.json"))?;
 
     let new_bytes =
         format_memory_bytes(&input.note.name, &input.note.description, &input.note.body)?;
@@ -166,6 +196,7 @@ where
                             previous_revision: None,
                             revision: existing_rev,
                             status: "unchanged".to_string(),
+                            warnings: Vec::new(),
                         });
                     }
                     if ex_norm == norm_name {
@@ -196,14 +227,18 @@ where
             ));
         }
 
-        update_meta_entry(
+        let mut warnings = Vec::new();
+        if let Some(w) = update_meta_entry(
             &dir,
+            None,
             &input.id,
             &actual_rev,
             &input.note.name,
             &input.note.description,
             &input.note.body,
-        );
+        ) {
+            warnings.push(w);
+        }
         let mut session = load_session_state(&root, &ctx.session);
         let key = read_state_key(ctx.project.as_deref(), input.scope, &input.id, false);
         session.last_read.insert(
@@ -222,6 +257,7 @@ where
             previous_revision: None,
             revision: actual_rev,
             status: "created".to_string(),
+            warnings,
         });
     }
 
@@ -285,18 +321,25 @@ where
     )?;
 
     if rename {
-        remove_meta_entry(&dir, &input.id);
         session.last_read.remove(&read_key);
     }
     let read_key = read_state_key(ctx.project.as_deref(), input.scope, new_id, false);
-    update_meta_entry(
+    let mut warnings = Vec::new();
+    if let Some(w) = update_meta_entry(
         &dir,
+        if rename {
+            Some(input.id.as_str())
+        } else {
+            None
+        },
         new_id,
         &new_rev,
         &input.note.name,
         &input.note.description,
         &input.note.body,
-    );
+    ) {
+        warnings.push(w);
+    }
     session.last_read.insert(
         read_key,
         ReadStamp {
@@ -313,16 +356,33 @@ where
         previous_revision: Some(base.to_string()),
         revision: new_rev,
         status: "updated".to_string(),
+        warnings,
     })
 }
 
-fn remove_meta_entry(dir: &Path, id: &str) {
-    let meta_path = dir.join(".meta.json");
-    if let Ok(bytes) = fs::read(&meta_path)
-        && let Ok(mut cache) = serde_json::from_slice::<MetaCache>(&bytes)
-    {
-        cache.entries.remove(id);
-        save_meta_cache(dir, &cache);
+fn remove_meta_entry(dir: &Path, id: &str) -> Option<String> {
+    let mut cache = match load_meta_cache_checked(dir) {
+        Ok(MetaLoadState::Loaded(c)) => c,
+        Ok(MetaLoadState::Missing | MetaLoadState::Corrupt) => return None,
+        Ok(MetaLoadState::Unreadable(reason)) => {
+            return Some(format!(
+                "META_NOT_SYNCED: memory change was committed and verified; do not retry the operation. Meta cache could not be read ({reason})."
+            ));
+        }
+        Err(err) => {
+            return Some(format!(
+                "META_NOT_SYNCED: memory change was committed and verified; do not retry the operation. Meta cache check failed ({}).",
+                err.message
+            ));
+        }
+    };
+    cache.entries.remove(id)?;
+    match save_meta_cache(dir, &cache) {
+        Ok(()) => None,
+        Err(err) => Some(format!(
+            "META_NOT_SYNCED: memory change was committed and verified; do not retry the operation. Meta cache was not updated ({}).",
+            err.message
+        )),
     }
 }
 
@@ -356,6 +416,7 @@ pub fn forget(ctx: &Context, input: Forget) -> Result<Removal> {
         crate::scope::verify_project_dir(&dir, path)?;
     }
     let _ = recover_orphaned_tx(&dir);
+    crate::windows::verify_existing_file_safe(&dir, &dir.join(".meta.json"))?;
 
     let mut session = load_session_state(&root, &ctx.session);
     let read_key = read_state_key(ctx.project.as_deref(), input.scope, &input.id, input.trash);
@@ -398,8 +459,11 @@ pub fn forget(ctx: &Context, input: Forget) -> Result<Removal> {
     if input.permanent {
         guarded.mark_delete()?;
         drop(guarded);
-        if !input.trash {
-            remove_meta_entry(&dir, &input.id);
+        let mut warnings = Vec::new();
+        if !input.trash
+            && let Some(w) = remove_meta_entry(&dir, &input.id)
+        {
+            warnings.push(w);
         }
         session.last_read.remove(&read_key);
         save_session_state(&root, &ctx.session, &session);
@@ -410,6 +474,7 @@ pub fn forget(ctx: &Context, input: Forget) -> Result<Removal> {
             permanent: true,
             trash_id: None,
             status: "purged".to_string(),
+            warnings,
         });
     }
 
@@ -430,6 +495,8 @@ pub fn forget(ctx: &Context, input: Forget) -> Result<Removal> {
     let trash_id = format!("{ts}-{nonce}");
     let trash_path = trash_dir.join(format!("{trash_id}.md"));
 
+    let meta_path = trash_dir.join(".trash-meta.json");
+    crate::windows::verify_existing_file_safe(&trash_dir, &meta_path)?;
     // Write verified copy to trash first, then delete the active file on the held handle.
     exclusive_create_via_move(&trash_dir, &trash_path, &original_bytes)?;
     if fs::read(&trash_path).ok().as_deref() != Some(&original_bytes) {
@@ -441,7 +508,7 @@ pub fn forget(ctx: &Context, input: Forget) -> Result<Removal> {
     drop(guarded);
 
     // The original ID is the name in the verified Markdown itself.
-    let meta_path = trash_dir.join(".trash-meta.json");
+    let mut warnings = Vec::new();
     let mut meta: serde_json::Map<String, serde_json::Value> = fs::read(&meta_path)
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
@@ -455,13 +522,20 @@ pub fn forget(ctx: &Context, input: Forget) -> Result<Removal> {
             "deletedAtEpochSecs": ts,
         }),
     );
-    if !crate::catalog::is_reparse_point(&meta_path)
-        && let Ok(bytes) = serde_json::to_vec_pretty(&meta)
+    match serde_json::to_vec_pretty(&meta)
+        .map_err(|_| CuenibError::io("failed to serialize trash metadata"))
+        .and_then(|bytes| crate::windows::write_safe_replace(&trash_dir, &meta_path, &bytes))
     {
-        let _ = fs::write(&meta_path, bytes);
+        Ok(()) => {}
+        Err(err) => warnings.push(format!(
+            "META_NOT_SYNCED: memory was moved to trash; do not retry the operation. Trash metadata was not updated ({}).",
+            err.message
+        )),
     }
 
-    remove_meta_entry(&dir, &input.id);
+    if let Some(w) = remove_meta_entry(&dir, &input.id) {
+        warnings.push(w);
+    }
     session.last_read.remove(&read_key);
     save_session_state(&root, &ctx.session, &session);
 
@@ -472,10 +546,11 @@ pub fn forget(ctx: &Context, input: Forget) -> Result<Removal> {
         permanent: false,
         trash_id: Some(trash_id),
         status: "trashed".to_string(),
+        warnings,
     })
 }
 
-pub fn restore(ctx: &Context, input: Restore) -> Result<Entry> {
+pub fn restore(ctx: &Context, input: Restore) -> Result<RestoreResult> {
     if !is_valid_memory_id(&input.id) {
         return Err(CuenibError::invalid_input("invalid trash id"));
     }
@@ -504,6 +579,7 @@ pub fn restore(ctx: &Context, input: Restore) -> Result<Entry> {
         crate::scope::verify_project_dir(&dir, path)?;
     }
     let _ = recover_orphaned_tx(&dir);
+    crate::windows::verify_existing_file_safe(&dir, &dir.join(".meta.json"))?;
 
     let mut session = load_session_state(&root, &ctx.session);
     let trash_read_key = read_state_key(ctx.project.as_deref(), input.scope, &input.id, true);
@@ -579,7 +655,18 @@ pub fn restore(ctx: &Context, input: Restore) -> Result<Entry> {
     guarded.mark_delete()?;
     drop(guarded);
 
-    update_meta_entry(&dir, &original_id, &disk_rev, &name, &description, &body);
+    let mut warnings = Vec::new();
+    if let Some(w) = update_meta_entry(
+        &dir,
+        None,
+        &original_id,
+        &disk_rev,
+        &name,
+        &description,
+        &body,
+    ) {
+        warnings.push(w);
+    }
     session.last_read.remove(&trash_read_key);
     let active_key = read_state_key(ctx.project.as_deref(), input.scope, &original_id, false);
     session.last_read.insert(
@@ -591,14 +678,17 @@ pub fn restore(ctx: &Context, input: Restore) -> Result<Entry> {
     );
     save_session_state(&root, &ctx.session, &session);
 
-    Ok(Entry {
-        scope: input.scope,
-        id: original_id,
-        revision: disk_rev,
-        name,
-        description,
-        summary_stale: false,
-        needs_read: false,
-        trash_id: None,
+    Ok(RestoreResult {
+        entry: Entry {
+            scope: input.scope,
+            id: original_id,
+            revision: disk_rev,
+            name,
+            description,
+            summary_stale: false,
+            needs_read: false,
+            trash_id: None,
+        },
+        warnings,
     })
 }

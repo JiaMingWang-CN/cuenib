@@ -877,3 +877,133 @@ fn project_publish_race() {
             .unwrap();
     assert_eq!(ws_marker["version"], 2);
 }
+
+#[test]
+fn steady_scan_never_rewrites_meta() {
+    let mut fx = Fixture::new("steady-meta");
+    let ws = fx.base_dir.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+
+    let created = fx.call_bound(
+        "s-sm",
+        std::slice::from_ref(&ws),
+        "memory_write",
+        json!({
+            "scope": "global",
+            "id": "stable-item",
+            "expectAbsent": true,
+            "note": { "name": "stable-item", "description": "stable desc", "body": "stable body" }
+        }),
+    );
+    assert_eq!(created["status"], "created", "{created}");
+
+    let global_dir = fx.root_dir().join("global");
+    let meta_path = global_dir.join(".meta.json");
+    let before_bytes = fs::read(&meta_path).unwrap();
+    let before_mtime = fs::metadata(&meta_path).unwrap().modified().unwrap();
+
+    // Hold a shared lock on global/.lock and run repeated scans.
+    let shared = common::TestFileLock::acquire_shared(&global_dir.join(".lock"));
+    for _ in 0..3 {
+        let listed = fx.call_bound("s-sm", std::slice::from_ref(&ws), "memory_list", json!({}));
+        assert_ne!(listed["isError"], json!(true), "{listed}");
+        assert_eq!(listed["diagnostics"], json!([]), "{listed}");
+    }
+    drop(shared);
+
+    assert_eq!(fs::read(&meta_path).unwrap(), before_bytes);
+    assert_eq!(
+        fs::metadata(&meta_path).unwrap().modified().unwrap(),
+        before_mtime
+    );
+}
+
+#[test]
+fn committed_body_survives_meta_failure() {
+    let mut fx = Fixture::new("meta-fail");
+    let ws = fx.base_dir.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+
+    let created = fx.call_bound(
+        "s-mf",
+        std::slice::from_ref(&ws),
+        "memory_write",
+        json!({
+            "scope": "global",
+            "id": "mf-note",
+            "expectAbsent": true,
+            "note": { "name": "mf-note", "description": "orig desc", "body": "orig body" }
+        }),
+    );
+    assert_eq!(created["status"], "created", "{created}");
+    let rev1 = created["revision"].as_str().unwrap().to_string();
+
+    let global_dir = fx.root_dir().join("global");
+    let meta_path = global_dir.join(".meta.json");
+    let note_path = global_dir.join("mf-note.md");
+    let meta_before = fs::read(&meta_path).unwrap();
+
+    // Make .meta.json read-only so replacement fails while .md update succeeds.
+    let mut perms = fs::metadata(&meta_path).unwrap().permissions();
+    perms.set_readonly(true);
+    fs::set_permissions(&meta_path, perms).unwrap();
+
+    let upd = fx.call_bound(
+        "s-mf",
+        std::slice::from_ref(&ws),
+        "memory_write",
+        json!({
+            "scope": "global",
+            "id": "mf-note",
+            "base": rev1,
+            "note": { "name": "mf-note", "description": "orig desc", "body": "updated body" }
+        }),
+    );
+
+    // Restore writable permission immediately for cleanup / subsequent checks.
+    let mut writable = fs::metadata(&meta_path).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    writable.set_readonly(false);
+    let _ = fs::set_permissions(&meta_path, writable);
+
+    assert_eq!(upd["status"], "updated", "{upd}");
+    assert!(
+        upd["warnings"].as_array().is_some_and(|w| w
+            .iter()
+            .any(|x| x.as_str().unwrap_or("").starts_with("META_NOT_SYNCED"))),
+        "expected META_NOT_SYNCED warning: {upd}"
+    );
+    assert!(String::from_utf8_lossy(&fs::read(&note_path).unwrap()).contains("updated body"));
+    assert_eq!(
+        fs::read(&meta_path).unwrap(),
+        meta_before,
+        "original baseline must remain intact"
+    );
+
+    // Because baseline still points at orig body while summary is unchanged, summaryStale is true.
+    let listed = fx.call_bound("s-mf", std::slice::from_ref(&ws), "memory_list", json!({}));
+    assert_eq!(listed["items"][0]["summaryStale"], json!(true), "{listed}");
+
+    // Successful plugin write updates baseline -> summaryStale becomes false.
+    let rev2 = upd["revision"].as_str().unwrap().to_string();
+    let upd2 = fx.call_bound(
+        "s-mf",
+        std::slice::from_ref(&ws),
+        "memory_write",
+        json!({
+            "scope": "global",
+            "id": "mf-note",
+            "base": rev2,
+            "note": { "name": "mf-note", "description": "orig desc", "body": "plugin body v3" }
+        }),
+    );
+    assert_eq!(upd2["status"], "updated", "{upd2}");
+    assert!(upd2.get("warnings").is_none(), "{upd2}");
+    let listed2 = fx.call_bound("s-mf", std::slice::from_ref(&ws), "memory_list", json!({}));
+    assert!(
+        !listed2["items"][0]["summaryStale"]
+            .as_bool()
+            .unwrap_or(false),
+        "{listed2}"
+    );
+}
