@@ -1084,3 +1084,547 @@ fn unsafe_link_never_reaches_target() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn same_session_is_not_shared_authority() {
+    let mut fx = common::Fixture::new("same-sess-auth");
+    let ws_a = fx.base_dir.join("proj-a");
+    fs::create_dir_all(&ws_a).unwrap();
+    let home = fx.home_dir.clone();
+    let sid = "identical-session-id";
+    let dsh_scope = json!({ "session": sid, "cwd": ws_a.to_string_lossy(), "epoch": "h" });
+
+    // AGY creates & reads a project entry.
+    let created = fx.call_bound(
+        sid,
+        std::slice::from_ref(&ws_a),
+        "memory_write",
+        json!({
+            "scope": "project",
+            "id": "shared-rule",
+            "expectAbsent": true,
+            "note": { "name": "shared-rule", "description": "共享规则摘要", "body": "绝不泄漏给未读端" }
+        }),
+    );
+    assert_eq!(created["status"], "created", "{created}");
+    let rev = created["revision"].as_str().unwrap().to_string();
+
+    // DSH sees name & description (no body literal), but cannot update without reading.
+    let dsh_list = issue_and_invoke(&home, dsh_scope.clone(), "c-l", "memory_list", json!({}));
+    assert_eq!(dsh_list["ok"], json!(true), "{dsh_list}");
+    assert!(dsh_list.to_string().contains("共享规则摘要"));
+    assert!(!dsh_list.to_string().contains("绝不泄漏给未读端"));
+
+    let dsh_unauth = issue_and_invoke(
+        &home,
+        dsh_scope.clone(),
+        "c-u",
+        "memory_write",
+        json!({
+            "scope": "project",
+            "id": "shared-rule",
+            "base": rev,
+            "note": { "name": "shared-rule", "description": "共享规则摘要", "body": "篡改" }
+        }),
+    );
+    assert_eq!(dsh_unauth["ok"], json!(false), "{dsh_unauth}");
+    assert_eq!(
+        dsh_unauth["error"]["code"], "PRECONDITION_REQUIRED",
+        "{dsh_unauth}"
+    );
+
+    // Swap unused AGY binding token into DSH invoke and unused DSH ticket into AGY MCP.
+    let agy_args = json!({});
+    let agy_hook = fx.pre_tool_use(sid, std::slice::from_ref(&ws_a), "memory_list", &agy_args);
+    let agy_token = agy_hook["overwrite"]["_cuenibBinding"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let dsh_req =
+        json!({ "scope": dsh_scope, "call": "c-swap", "tool": "memory_list", "args": {} });
+    let dsh_issued = dsh_call(
+        &home,
+        None,
+        &json!({ "v": 1, "op": "issue", "request": dsh_req }),
+    );
+    let dsh_ticket = dsh_issued["value"]["ticket"].as_str().unwrap().to_string();
+
+    let dsh_with_agy = dsh_call(
+        &home,
+        None,
+        &json!({ "v": 1, "op": "invoke", "request": dsh_req, "ticket": agy_token }),
+    );
+    assert_eq!(dsh_with_agy["error"]["code"], "UNTRUSTED", "{dsh_with_agy}");
+
+    let agy_with_dsh = fx.call_raw(
+        Some(sid),
+        "memory_list",
+        json!({ "_cuenibBinding": dsh_ticket }),
+    );
+    assert_eq!(agy_with_dsh["isError"], json!(true), "{agy_with_dsh}");
+    assert_eq!(agy_with_dsh["code"], "UNTRUSTED", "{agy_with_dsh}");
+
+    // Original unused credentials still succeed exactly once on their own hosts.
+    let agy_ok = fx.call_raw(
+        Some(sid),
+        "memory_list",
+        json!({ "_cuenibBinding": agy_token }),
+    );
+    assert_ne!(agy_ok["isError"], json!(true), "{agy_ok}");
+    let dsh_ok = dsh_call(
+        &home,
+        None,
+        &json!({ "v": 1, "op": "invoke", "request": dsh_req, "ticket": dsh_ticket }),
+    );
+    assert_eq!(dsh_ok["ok"], json!(true), "{dsh_ok}");
+
+    // Confirming AGY catalog does not affect DSH's first delivery.
+    let agy_inv = fx.hook(json!({
+        "hookEventName": "PreInvocation",
+        "conversationId": sid,
+        "workspacePaths": [ws_a.to_string_lossy()],
+        "invocationNum": 0
+    }));
+    assert!(agy_inv["injectSteps"][0]["systemMessage"]["systemMessage"].is_string());
+    let dsh_plan = dsh_call(
+        &home,
+        None,
+        &json!({ "v": 1, "op": "plan", "scope": dsh_scope, "messageId": "m-dsh", "force": false }),
+    );
+    assert!(
+        dsh_plan["value"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("shared-rule")
+    );
+}
+
+#[test]
+fn cross_host_lifecycle() {
+    let mut fx = common::Fixture::new("cross-lifecycle");
+    let ws_a = fx.base_dir.join("proj-a");
+    let ws_b = fx.base_dir.join("proj-b");
+    fs::create_dir_all(&ws_a).unwrap();
+    fs::create_dir_all(&ws_b).unwrap();
+    let home = fx.home_dir.clone();
+    let scope_a = json!({ "session": "dsh-life", "cwd": ws_a.to_string_lossy(), "epoch": "h" });
+    let scope_b = json!({ "session": "dsh-b", "cwd": ws_b.to_string_lossy(), "epoch": "h" });
+
+    // AGY creates global + project A entries.
+    let g = fx.call_bound(
+        "agy-life",
+        std::slice::from_ref(&ws_a),
+        "memory_write",
+        json!({
+            "scope": "global",
+            "id": "g-shared",
+            "expectAbsent": true,
+            "note": { "name": "g-shared", "description": "global desc", "body": "global body" }
+        }),
+    );
+    assert_eq!(g["status"], "created", "{g}");
+    let p = fx.call_bound(
+        "agy-life",
+        std::slice::from_ref(&ws_a),
+        "memory_write",
+        json!({
+            "scope": "project",
+            "id": "p-life",
+            "expectAbsent": true,
+            "note": { "name": "p-life", "description": "v1 desc", "body": "v1 body" }
+        }),
+    );
+    assert_eq!(p["status"], "created", "{p}");
+    let rev1 = p["revision"].as_str().unwrap().to_string();
+
+    // DSH reads same revision & body in project A; project B sees only global.
+    let dsh_r1 = issue_and_invoke(
+        &home,
+        scope_a.clone(),
+        "c-r1",
+        "memory_read",
+        json!({ "scope": "project", "id": "p-life" }),
+    );
+    assert_eq!(dsh_r1["value"]["revision"], json!(rev1), "{dsh_r1}");
+    assert_eq!(dsh_r1["value"]["body"], "v1 body");
+
+    let list_b = issue_and_invoke(&home, scope_b, "c-b", "memory_list", json!({}));
+    let b_ids: Vec<&str> = list_b["value"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(b_ids, vec!["g-shared"], "{b_ids:?}");
+    assert!(list_b["value"]["renderedBytes"].as_u64().unwrap() <= 16 * 1024);
+
+    // Same-ID update on AGY -> DSH sees needsRead=true, stale base CONFLICT, re-read & merge ok.
+    let upd = fx.call_bound(
+        "agy-life",
+        std::slice::from_ref(&ws_a),
+        "memory_write",
+        json!({
+            "scope": "project",
+            "id": "p-life",
+            "base": rev1,
+            "note": { "name": "p-life", "description": "v2 desc", "body": "v2 body" }
+        }),
+    );
+    assert_eq!(upd["status"], "updated", "{upd}");
+    let list_a = issue_and_invoke(&home, scope_a.clone(), "c-la", "memory_list", json!({}));
+    let p_item = list_a["value"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == "p-life")
+        .unwrap();
+    assert_eq!(p_item["needsRead"], json!(true), "{p_item}");
+    let stale_err = issue_and_invoke(
+        &home,
+        scope_a.clone(),
+        "c-stale",
+        "memory_write",
+        json!({
+            "scope": "project",
+            "id": "p-life",
+            "base": rev1,
+            "note": { "name": "p-life", "description": "bad", "body": "bad" }
+        }),
+    );
+    assert_eq!(stale_err["error"]["code"], "CONFLICT", "{stale_err}");
+    let dsh_r2 = issue_and_invoke(
+        &home,
+        scope_a.clone(),
+        "c-r2",
+        "memory_read",
+        json!({ "scope": "project", "id": "p-life" }),
+    );
+    let rev2 = dsh_r2["value"]["revision"].as_str().unwrap().to_string();
+
+    // Rename on DSH -> old ID NOT_FOUND on AGY, new ID unread write PRECONDITION_REQUIRED.
+    let renamed = issue_and_invoke(
+        &home,
+        scope_a.clone(),
+        "c-ren",
+        "memory_write",
+        json!({
+            "scope": "project",
+            "id": "p-life",
+            "base": rev2,
+            "note": { "name": "p-renamed", "description": "v3 desc", "body": "v3 body" }
+        }),
+    );
+    assert_eq!(renamed["value"]["id"], "p-renamed", "{renamed}");
+    let rev3 = renamed["value"]["revision"].as_str().unwrap().to_string();
+    let old_read = fx.call_bound(
+        "agy-life",
+        std::slice::from_ref(&ws_a),
+        "memory_read",
+        json!({ "scope": "project", "id": "p-life" }),
+    );
+    assert_eq!(old_read["code"], "NOT_FOUND", "{old_read}");
+    let new_unread = fx.call_bound(
+        "agy-life",
+        std::slice::from_ref(&ws_a),
+        "memory_write",
+        json!({
+            "scope": "project",
+            "id": "p-renamed",
+            "base": rev3,
+            "note": { "name": "p-renamed", "description": "nope", "body": "nope" }
+        }),
+    );
+    assert_eq!(new_unread["code"], "PRECONDITION_REQUIRED", "{new_unread}");
+
+    // Soft forget on DSH -> AGY reads trash by trashId -> AGY restores -> trash gone, active back.
+    let trashed = issue_and_invoke(
+        &home,
+        scope_a.clone(),
+        "c-fg",
+        "memory_forget",
+        json!({ "scope": "project", "id": "p-renamed", "base": rev3, "reason": "drill" }),
+    );
+    let trash_id = trashed["value"]["trashId"].as_str().unwrap().to_string();
+    let tr_read = fx.call_bound(
+        "agy-life",
+        std::slice::from_ref(&ws_a),
+        "memory_read",
+        json!({ "scope": "project", "id": trash_id, "trash": true }),
+    );
+    let tr_rev = tr_read["revision"].as_str().unwrap().to_string();
+    let restored = fx.call_bound(
+        "agy-life",
+        std::slice::from_ref(&ws_a),
+        "memory_restore",
+        json!({ "scope": "project", "id": trash_id, "base": tr_rev, "reason": "undo" }),
+    );
+    assert_eq!(restored["id"], "p-renamed", "{restored}");
+    let trash_after = issue_and_invoke(
+        &home,
+        scope_a,
+        "c-tl",
+        "memory_list",
+        json!({ "trash": true }),
+    );
+    assert_eq!(trash_after["value"]["items"], json!([]), "{trash_after}");
+}
+
+#[test]
+fn concurrent_catalog_keeps_current_baseline() {
+    let mut fx = common::Fixture::new("conc-cross");
+    let ws = fx.base_dir.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    let home = fx.home_dir.clone();
+    let dsh_scope = json!({ "session": "conc-dsh", "cwd": ws.to_string_lossy(), "epoch": "h" });
+
+    let created = fx.call_bound(
+        "conc-agy",
+        std::slice::from_ref(&ws),
+        "memory_write",
+        json!({
+            "scope": "global",
+            "id": "race-item",
+            "expectAbsent": true,
+            "note": { "name": "race-item", "description": "initial", "body": "initial body" }
+        }),
+    );
+    let base_rev = created["revision"].as_str().unwrap().to_string();
+    let _ = fx.call_bound(
+        "conc-agy",
+        std::slice::from_ref(&ws),
+        "memory_write",
+        json!({
+            "scope": "global",
+            "id": "stable-item",
+            "expectAbsent": true,
+            "note": { "name": "stable-item", "description": "stable", "body": "stable body" }
+        }),
+    );
+    let _ = issue_and_invoke(
+        &home,
+        dsh_scope.clone(),
+        "c-r0",
+        "memory_read",
+        json!({ "scope": "global", "id": "race-item" }),
+    );
+
+    // 1. Concurrent update from same base revision: exactly 1 succeeds, 1 CONFLICT.
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let h_agy = home.clone();
+    let ws_agy = ws.clone();
+    let b_agy = barrier.clone();
+    let agy_upd_args = json!({
+        "scope": "global",
+        "id": "race-item",
+        "base": base_rev,
+        "note": { "name": "race-item", "description": "agy", "body": "agy body" }
+    });
+    let agy_hook = fx.pre_tool_use(
+        "conc-agy",
+        std::slice::from_ref(&ws),
+        "memory_write",
+        &agy_upd_args,
+    );
+    let mut agy_bound = agy_upd_args.clone();
+    agy_bound["_cuenibBinding"] = agy_hook["overwrite"]["_cuenibBinding"].clone();
+    let t_agy = std::thread::spawn(move || {
+        let mut child = Command::new(common::cuenib_exe())
+            .arg("mcp")
+            .current_dir(&ws_agy)
+            .env("USERPROFILE", &h_agy)
+            .env("HOME", &h_agy)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+        use std::io::BufRead;
+        for msg in [
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"c","version":"0.1.0"}}}),
+            json!({"jsonrpc":"2.0","method":"notifications/initialized","params":{}}),
+        ] {
+            writeln!(stdin, "{}", serde_json::to_string(&msg).unwrap()).unwrap();
+        }
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        let _ = stdout.read_line(&mut line);
+        b_agy.wait();
+        let call = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"memory_write","arguments":agy_bound,"_meta":{"antigravity.google/conversation_id":"conc-agy"}}});
+        writeln!(stdin, "{}", serde_json::to_string(&call).unwrap()).unwrap();
+        stdin.flush().unwrap();
+        line.clear();
+        let _ = stdout.read_line(&mut line);
+        drop(stdin);
+        let _ = child.wait();
+        let v: Value = serde_json::from_str(line.trim()).unwrap();
+        let text = v["result"]["content"][0]["text"].as_str().unwrap_or("{}");
+        serde_json::from_str::<Value>(text).unwrap()
+    });
+
+    let dsh_req = json!({
+        "scope": dsh_scope,
+        "call": "c-race",
+        "tool": "memory_write",
+        "args": {
+            "scope": "global",
+            "id": "race-item",
+            "base": base_rev,
+            "note": { "name": "race-item", "description": "dsh", "body": "dsh body" }
+        }
+    });
+    let dsh_iss = dsh_call(
+        &home,
+        None,
+        &json!({ "v": 1, "op": "issue", "request": dsh_req }),
+    );
+    let dsh_tok = dsh_iss["value"]["ticket"].as_str().unwrap().to_string();
+    let h_dsh = home.clone();
+    let b_dsh = barrier.clone();
+    let t_dsh = std::thread::spawn(move || {
+        b_dsh.wait();
+        dsh_call(
+            &h_dsh,
+            None,
+            &json!({ "v": 1, "op": "invoke", "request": dsh_req, "ticket": dsh_tok }),
+        )
+    });
+
+    let r_agy = t_agy.join().unwrap();
+    let r_dsh = t_dsh.join().unwrap();
+    let agy_won = r_agy.get("status").and_then(Value::as_str) == Some("updated");
+    let dsh_won = r_dsh["ok"] == json!(true);
+    assert_eq!(agy_won as u8 + dsh_won as u8, 1, "agy={r_agy}, dsh={r_dsh}");
+    if agy_won {
+        assert_eq!(r_dsh["error"]["code"], "CONFLICT", "{r_dsh}");
+    } else {
+        assert_eq!(r_agy["code"], "CONFLICT", "{r_agy}");
+    }
+
+    // 2. 100 rounds overlapping updates/renames vs scans/reads.
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let done_r = done.clone();
+    let h_reader = home.clone();
+    let scope_reader = dsh_scope.clone();
+    let reader = std::thread::spawn(move || {
+        let mut scans = 0usize;
+        let mut seq = 0usize;
+        while !done_r.load(std::sync::atomic::Ordering::Relaxed) {
+            let l = issue_and_invoke(
+                &h_reader,
+                scope_reader.clone(),
+                &format!("sl-{seq}"),
+                "memory_list",
+                json!({}),
+            );
+            assert_eq!(l["ok"], json!(true), "{l}");
+            assert_eq!(
+                l["value"]["diagnostics"],
+                json!([]),
+                "unexpected diagnostic: {l}"
+            );
+            assert!(!l.to_string().contains("CORRUPT_FILE"), "{l}");
+            let s = issue_and_invoke(
+                &h_reader,
+                scope_reader.clone(),
+                &format!("sr-{seq}"),
+                "memory_read",
+                json!({ "scope": "global", "id": "stable-item" }),
+            );
+            assert_eq!(s["ok"], json!(true), "{s}");
+            scans += 1;
+            seq += 1;
+        }
+        scans
+    });
+
+    let mut cur_id = "churn-0".to_string();
+    let c0 = fx.call_bound(
+        "conc-agy",
+        std::slice::from_ref(&ws),
+        "memory_write",
+        json!({
+            "scope": "global",
+            "id": cur_id,
+            "expectAbsent": true,
+            "note": { "name": cur_id, "description": "churn", "body": "v0" }
+        }),
+    );
+    let mut cur_rev = c0["revision"].as_str().unwrap().to_string();
+    for i in 1..=100usize {
+        let next_id = if i % 10 == 0 {
+            format!("churn-{i}")
+        } else {
+            cur_id.clone()
+        };
+        let w = fx.call_bound(
+            "conc-agy",
+            std::slice::from_ref(&ws),
+            "memory_write",
+            json!({
+                "scope": "global",
+                "id": cur_id,
+                "base": cur_rev,
+                "note": { "name": next_id, "description": "churn", "body": format!("v{i}") }
+            }),
+        );
+        assert_eq!(w["status"], "updated", "round {i}: {w}");
+        cur_id = next_id;
+        cur_rev = w["revision"].as_str().unwrap().to_string();
+    }
+    done.store(true, std::sync::atomic::Ordering::Relaxed);
+    let scan_count = reader.join().unwrap();
+    assert!(scan_count >= 1, "expected overlapping reader scans");
+
+    // 3. Final .meta.json parses cleanly and plugin body-only edit keeps summaryStale=false,
+    // while external body-only edit reports summaryStale=true on BOTH hosts.
+    let meta_path = fx.root_dir().join("global").join(".meta.json");
+    let meta: Value = serde_json::from_slice(&fs::read(&meta_path).unwrap()).unwrap();
+    assert!(meta["entries"].get(&cur_id).is_some(), "{meta}");
+    let after_list = fx.call_bound(
+        "conc-agy",
+        std::slice::from_ref(&ws),
+        "memory_list",
+        json!({}),
+    );
+    let churn_item = after_list["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == cur_id)
+        .unwrap();
+    assert!(!churn_item["summaryStale"].as_bool().unwrap_or(false));
+
+    write_note(
+        &fx.root_dir().join("global"),
+        &cur_id,
+        "churn",
+        "external edit",
+    );
+    let agy_stale = fx.call_bound(
+        "conc-agy",
+        std::slice::from_ref(&ws),
+        "memory_list",
+        json!({}),
+    );
+    let dsh_stale = issue_and_invoke(&home, dsh_scope, "c-stale-chk", "memory_list", json!({}));
+    assert_eq!(
+        agy_stale["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"] == cur_id)
+            .unwrap()["summaryStale"],
+        json!(true)
+    );
+    assert_eq!(
+        dsh_stale["value"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"] == cur_id)
+            .unwrap()["summaryStale"],
+        json!(true)
+    );
+}
