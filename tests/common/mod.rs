@@ -3,6 +3,147 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+#[allow(dead_code)]
+pub struct TestFileLock {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+unsafe impl Send for TestFileLock {}
+
+impl TestFileLock {
+    #[allow(dead_code)]
+    pub fn acquire_exclusive(path: &Path) -> Self {
+        Self::acquire(path, true)
+    }
+
+    #[allow(dead_code)]
+    pub fn acquire_shared(path: &Path) -> Self {
+        Self::acquire(path, false)
+    }
+
+    fn acquire(path: &Path, exclusive: bool) -> Self {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::Storage::FileSystem::{
+            CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, OPEN_ALWAYS,
+            OPEN_EXISTING,
+        };
+        use windows_sys::Win32::System::IO::OVERLAPPED;
+
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let wide: Vec<u16> = OsStr::new(path)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let (access, disposition) = if exclusive {
+            (GENERIC_READ | GENERIC_WRITE, OPEN_ALWAYS)
+        } else if path.exists() {
+            (GENERIC_READ, OPEN_EXISTING)
+        } else {
+            (GENERIC_READ | GENERIC_WRITE, OPEN_ALWAYS)
+        };
+        unsafe {
+            let handle = CreateFileW(
+                wide.as_ptr(),
+                access,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null(),
+                disposition,
+                FILE_ATTRIBUTE_NORMAL,
+                std::ptr::null_mut(),
+            );
+            assert_ne!(
+                handle, INVALID_HANDLE_VALUE,
+                "open lock file failed: {path:?}"
+            );
+            let mut overlapped: OVERLAPPED = std::mem::zeroed();
+            let flags = if exclusive {
+                LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY
+            } else {
+                LOCKFILE_FAIL_IMMEDIATELY
+            };
+            let ok = LockFileEx(handle, flags, 0, u32::MAX, u32::MAX, &mut overlapped);
+            assert_ne!(ok, 0, "LockFileEx failed on {path:?}");
+            Self { handle }
+        }
+    }
+}
+
+impl Drop for TestFileLock {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::Storage::FileSystem::UnlockFileEx;
+        use windows_sys::Win32::System::IO::OVERLAPPED;
+        unsafe {
+            let mut overlapped: OVERLAPPED = std::mem::zeroed();
+            let _ = UnlockFileEx(self.handle, 0, u32::MAX, u32::MAX, &mut overlapped);
+            let _ = CloseHandle(self.handle);
+        }
+    }
+}
+
+#[allow(dead_code)]
+pub fn run_with_timeout<T: Send + 'static>(
+    timeout: Duration,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    rx.recv_timeout(timeout).ok()
+}
+
+#[allow(dead_code)]
+pub fn run_exe_with_timeout(
+    args: &[&str],
+    home: &Path,
+    dsh_home: Option<&Path>,
+    input: &Value,
+    timeout: Duration,
+) -> (Option<std::process::Output>, Duration) {
+    let mut cmd = Command::new(cuenib_exe());
+    cmd.args(args)
+        .env("USERPROFILE", home)
+        .env("HOME", home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(dh) = dsh_home {
+        cmd.env("DSH_HOME", dh);
+    }
+    let start = Instant::now();
+    let mut child = cmd.spawn().expect("spawn cuenib");
+    let bytes = serde_json::to_vec(input).expect("serialize input");
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(&bytes)
+        .expect("write stdin");
+    drop(child.stdin.take());
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let pid = child.id();
+    std::thread::spawn(move || {
+        let _ = tx.send(child.wait_with_output());
+    });
+    match rx.recv_timeout(timeout) {
+        Ok(res) => (Some(res.expect("wait output")), start.elapsed()),
+        Err(_) => {
+            let _ = Command::new("taskkill")
+                .args(["/F", "/PID", &pid.to_string()])
+                .output();
+            (None, start.elapsed())
+        }
+    }
+}
 
 static COUNTER: AtomicU64 = AtomicU64::new(1);
 

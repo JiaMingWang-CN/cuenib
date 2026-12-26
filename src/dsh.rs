@@ -285,7 +285,7 @@ pub fn run() -> Result<()> {
         .read_to_string(&mut raw)
         .map_err(|e| CuenibError::io(format!("failed to read stdin: {e}")))?;
 
-    let response = match handle_request(&raw) {
+    let response = match crate::windows::with_lock_budget(|| handle_request(&raw)) {
         Ok(value) => json!({ "ok": true, "value": value }),
         Err(err) => json!({
             "ok": false,

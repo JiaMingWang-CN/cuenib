@@ -104,33 +104,10 @@ fn folder_name(path: &str, limit: usize) -> Result<String> {
     Ok(encoded)
 }
 
-pub(crate) fn project_dir(root: &Path, path: &str, create: bool) -> Result<PathBuf> {
-    let projects = root.join("projects");
-    if !Path::new(path).is_absolute() || path.contains('/') || is_reparse_point(&projects) {
-        return Err(CuenibError::scope_denied("invalid project root"));
-    }
-    // Keep room for the extended path prefix, journals and the longest valid note.
-    let limit = 255.min(32767usize.saturating_sub(projects.as_os_str().len() + 512));
-    let dir = projects.join(folder_name(path, limit)?);
+pub(crate) fn verify_project_dir(dir: &Path, path: &str) -> Result<()> {
     let marker = dir.join(".workspace.json");
-    let expected = serde_json::json!({"version":ROOT_VERSION, "path":path});
-    if create && !dir.exists() {
-        let _lock = ScopeLock::acquire(&projects)?;
-        if !dir.exists() {
-            // Publish the folder and its marker together so an overlapping read
-            // never observes an unverified, half-initialized workspace.
-            let staging = projects.join(format!(".new-{}", random_hex(16)?));
-            fs::create_dir(&staging)
-                .map_err(|_| CuenibError::io("cannot create workspace directory"))?;
-            exclusive_create_via_move(
-                &staging,
-                &staging.join(".workspace.json"),
-                expected.to_string().as_bytes(),
-            )?;
-            move_exclusive(&staging, &dir)?;
-        }
-    }
-    if is_reparse_point(&dir) || is_reparse_point(&marker) {
+    let expected = serde_json::json!({"version": ROOT_VERSION, "path": path});
+    if is_reparse_point(dir) || is_reparse_point(&marker) {
         return Err(CuenibError::scope_denied(
             "workspace links are not permitted",
         ));
@@ -146,6 +123,47 @@ pub(crate) fn project_dir(root: &Path, path: &str, create: bool) -> Result<PathB
             "workspace identity missing or mismatched",
         ));
     }
+    Ok(())
+}
+
+pub(crate) fn project_dir(root: &Path, path: &str, create: bool) -> Result<PathBuf> {
+    let projects = root.join("projects");
+    if !Path::new(path).is_absolute() || path.contains('/') || is_reparse_point(&projects) {
+        return Err(CuenibError::scope_denied("invalid project root"));
+    }
+    // Keep room for the extended path prefix, journals and the longest valid note.
+    let limit = 255.min(32767usize.saturating_sub(projects.as_os_str().len() + 512));
+    let dir = projects.join(folder_name(path, limit)?);
+    let expected = serde_json::json!({"version": ROOT_VERSION, "path": path});
+    if create && !dir.exists() {
+        let _lock = ScopeLock::acquire(&projects)?;
+        if !dir.exists() {
+            // Publish the folder and its marker together so an overlapping read
+            // never observes an unverified, half-initialized workspace.
+            let staging = projects.join(format!(".new-{}", random_hex(16)?));
+            fs::create_dir(&staging)
+                .map_err(|_| CuenibError::io("cannot create workspace directory"))?;
+            let staged_marker = staging.join(".workspace.json");
+            let write_res = exclusive_create_via_move(
+                &staging,
+                &staged_marker,
+                expected.to_string().as_bytes(),
+            );
+            if let Err(err) = write_res {
+                let _ = fs::remove_file(&staged_marker);
+                let _ = fs::remove_dir(&staging);
+                return Err(err);
+            }
+            if let Err(err) = move_exclusive(&staging, &dir) {
+                let _ = fs::remove_file(&staged_marker);
+                let _ = fs::remove_dir(&staging);
+                if err.code != "EXISTS" {
+                    return Err(err);
+                }
+            }
+        }
+    }
+    verify_project_dir(&dir, path)?;
     Ok(dir)
 }
 

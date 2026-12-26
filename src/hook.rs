@@ -20,27 +20,33 @@ pub fn run() -> Result<()> {
         })?
     };
 
-    let (output, confirm) = handle_event_with_confirm(&payload)?;
-    let encoded = serde_json::to_string(&output).map_err(|e| {
-        crate::contracts::CuenibError::io(format!("failed to serialize hook output: {e}"))
-    })?;
-    let mut stdout = io::stdout().lock();
-    writeln!(stdout, "{encoded}")
-        .and_then(|_| stdout.flush())
-        .map_err(|e| crate::contracts::CuenibError::io(format!("failed to write stdout: {e}")))?;
+    crate::windows::with_lock_budget(|| {
+        let (output, confirm) = handle_event_with_confirm(&payload)?;
+        let encoded = serde_json::to_string(&output).map_err(|e| {
+            crate::contracts::CuenibError::io(format!("failed to serialize hook output: {e}"))
+        })?;
+        let mut stdout = io::stdout().lock();
+        writeln!(stdout, "{encoded}")
+            .and_then(|_| stdout.flush())
+            .map_err(|e| {
+                crate::contracts::CuenibError::io(format!("failed to write stdout: {e}"))
+            })?;
 
-    if let Some((session_id, pending)) = confirm {
-        let _ = crate::session::confirm_delivery(&session_id, &pending);
-    }
-    Ok(())
+        if let Some((session_id, pending)) = confirm {
+            let _ = crate::session::confirm_delivery(&session_id, &pending);
+        }
+        Ok(())
+    })
 }
 
 pub fn handle_event(payload: &Value) -> Result<Value> {
-    let (output, confirm) = handle_event_with_confirm(payload)?;
-    if let Some((session_id, pending)) = confirm {
-        crate::session::confirm_delivery(&session_id, &pending)?;
-    }
-    Ok(output)
+    crate::windows::with_lock_budget(|| {
+        let (output, confirm) = handle_event_with_confirm(payload)?;
+        if let Some((session_id, pending)) = confirm {
+            crate::session::confirm_delivery(&session_id, &pending)?;
+        }
+        Ok(output)
+    })
 }
 
 fn handle_event_with_confirm(

@@ -680,3 +680,79 @@ fn dsh_confirm_rejects_mismatch_and_preserves_last_read() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn dsh_busy_scope_never_commits() {
+    let base = common::create_temp_dir("dsh-busy-scope");
+    let home = base.join("home");
+    let dsh_root = home.join(".dsh").join("cuenib");
+    init_dsh_root(&dsh_root);
+    let scope = json!({ "session": "s-busy", "cwd": null, "epoch": "header" });
+
+    let created = issue_and_invoke(
+        &home,
+        scope.clone(),
+        "c-create",
+        "memory_write",
+        json!({
+            "scope": "global",
+            "id": "dsh-lock-note",
+            "expectAbsent": true,
+            "note": { "name": "dsh-lock-note", "description": "orig", "body": "orig body" }
+        }),
+    );
+    assert_eq!(created["value"]["status"], "created", "{created}");
+    let rev = created["value"]["revision"].as_str().unwrap().to_string();
+    let note_path = dsh_root.join("global").join("dsh-lock-note.md");
+    let before = fs::read(&note_path).unwrap();
+
+    let update_args = json!({
+        "scope": "global",
+        "id": "dsh-lock-note",
+        "base": rev,
+        "note": { "name": "dsh-lock-note", "description": "new", "body": "new body" }
+    });
+    let call_req = json!({
+        "scope": scope,
+        "call": "c-busy",
+        "tool": "memory_write",
+        "args": update_args
+    });
+    let issued = dsh_call(
+        &home,
+        None,
+        &json!({ "v": 1, "op": "issue", "request": call_req }),
+    );
+    let ticket = issued["value"]["ticket"].as_str().unwrap().to_string();
+
+    let lock = common::TestFileLock::acquire_exclusive(&dsh_root.join("global").join(".lock"));
+    let (out_opt, elapsed) = common::run_exe_with_timeout(
+        &["dsh"],
+        &home,
+        None,
+        &json!({ "v": 1, "op": "invoke", "request": call_req, "ticket": ticket }),
+        std::time::Duration::from_secs(10),
+    );
+    drop(lock);
+
+    let out = out_opt.expect("cuenib dsh must exit within 10s when scope lock is held");
+    assert!(out.status.success(), "{:?}", out.stderr);
+    let resp: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(resp["ok"], json!(false), "{resp}");
+    assert_eq!(resp["error"]["code"], "IO_ERROR", "{resp}");
+    assert!(
+        elapsed >= std::time::Duration::from_secs(3),
+        "expected >=3s wait, got {elapsed:?}"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(10),
+        "expected <10s exit, got {elapsed:?}"
+    );
+    assert_eq!(fs::read(&note_path).unwrap(), before);
+
+    // Unlock and retry with a fresh ticket
+    let retried = issue_and_invoke(&home, scope, "c-retry", "memory_write", update_args);
+    assert_eq!(retried["value"]["status"], "updated", "{retried}");
+
+    let _ = fs::remove_dir_all(&base);
+}

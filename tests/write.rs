@@ -625,3 +625,255 @@ fn concurrent_agy_hook_checklist_and_mcp_read_write_preserve_state() {
         "mutation cooldown lost: {state}"
     );
 }
+
+#[test]
+fn busy_scope_never_commits() {
+    let mut fx = Fixture::new("busy-scope");
+    let ws = fx.base_dir.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+
+    let created = fx.call_bound(
+        "sess-busy",
+        std::slice::from_ref(&ws),
+        "memory_write",
+        json!({
+            "scope": "global",
+            "id": "lock-target",
+            "expectAbsent": true,
+            "note": { "name": "lock-target", "description": "orig", "body": "original body" }
+        }),
+    );
+    assert_eq!(created["status"], "created", "{created}");
+    let rev = created["revision"].as_str().unwrap().to_string();
+    let note_path = fx.root_dir().join("global").join("lock-target.md");
+    let before = fs::read(&note_path).unwrap();
+
+    let update_args = json!({
+        "scope": "global",
+        "id": "lock-target",
+        "base": rev,
+        "note": { "name": "lock-target", "description": "new", "body": "new body" }
+    });
+    let hook_out = fx.pre_tool_use(
+        "sess-busy",
+        std::slice::from_ref(&ws),
+        "memory_write",
+        &update_args,
+    );
+    let mut bound_args = update_args.clone();
+    bound_args["_cuenibBinding"] = hook_out["overwrite"]["_cuenibBinding"].clone();
+
+    let lock_path = fx.root_dir().join("global").join(".lock");
+    let lock = common::TestFileLock::acquire_exclusive(&lock_path);
+    let start = std::time::Instant::now();
+    let res = fx.call_raw(Some("sess-busy"), "memory_write", bound_args);
+    let elapsed = start.elapsed();
+    drop(lock);
+
+    assert_eq!(res["isError"], json!(true), "{res}");
+    assert_eq!(res["code"], "IO_ERROR", "{res}");
+    assert!(
+        elapsed >= std::time::Duration::from_secs(3),
+        "expected >=3s wait, got {elapsed:?}"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(10),
+        "expected <10s exit, got {elapsed:?}"
+    );
+    assert_eq!(fs::read(&note_path).unwrap(), before);
+
+    // Retry on the same MCP process with a fresh credential succeeds (budget reset).
+    let retried = fx.call_bound(
+        "sess-busy",
+        std::slice::from_ref(&ws),
+        "memory_write",
+        update_args,
+    );
+    assert_eq!(retried["status"], "updated", "{retried}");
+}
+
+#[test]
+fn busy_session_times_out() {
+    let mut fx = Fixture::new("busy-sess");
+    let ws = fx.base_dir.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+
+    let created = fx.call_bound(
+        "sess-slock",
+        std::slice::from_ref(&ws),
+        "memory_write",
+        json!({
+            "scope": "global",
+            "id": "slock-note",
+            "expectAbsent": true,
+            "note": { "name": "slock-note", "description": "orig", "body": "original body" }
+        }),
+    );
+    assert_eq!(created["status"], "created", "{created}");
+    let rev = created["revision"].as_str().unwrap().to_string();
+    let note_path = fx.root_dir().join("global").join("slock-note.md");
+    let before = fs::read(&note_path).unwrap();
+
+    let update_args = json!({
+        "scope": "global",
+        "id": "slock-note",
+        "base": rev,
+        "note": { "name": "slock-note", "description": "new", "body": "new body" }
+    });
+    let hook_out = fx.pre_tool_use(
+        "sess-slock",
+        std::slice::from_ref(&ws),
+        "memory_write",
+        &update_args,
+    );
+    let mut bound_args = update_args.clone();
+    bound_args["_cuenibBinding"] = hook_out["overwrite"]["_cuenibBinding"].clone();
+
+    let key = sha256_hex("sess-slock".as_bytes());
+    let lock_path = fx
+        .root_dir()
+        .join("runtime")
+        .join("sessions")
+        .join(format!("{}.lock", &key[..32]));
+    let lock = common::TestFileLock::acquire_exclusive(&lock_path);
+    let start = std::time::Instant::now();
+    let res = fx.call_raw(Some("sess-slock"), "memory_write", bound_args);
+    let elapsed = start.elapsed();
+    drop(lock);
+
+    assert_eq!(res["isError"], json!(true), "{res}");
+    assert_eq!(res["code"], "IO_ERROR", "{res}");
+    assert!(
+        elapsed >= std::time::Duration::from_secs(3),
+        "expected >=3s wait, got {elapsed:?}"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(10),
+        "expected <10s exit, got {elapsed:?}"
+    );
+    assert_eq!(fs::read(&note_path).unwrap(), before);
+
+    let retried = fx.call_bound(
+        "sess-slock",
+        std::slice::from_ref(&ws),
+        "memory_write",
+        update_args,
+    );
+    assert_eq!(retried["status"], "updated", "{retried}");
+}
+
+#[test]
+fn project_publish_race() {
+    let mut fx_init = Fixture::new("proj-race");
+    let ws = fx_init.base_dir.join("ws-race");
+    fs::create_dir_all(&ws).unwrap();
+    // Pre-initialize root so both workers race on publishing the project dir itself.
+    let _ = fx_init.call_bound(
+        "init-sess",
+        std::slice::from_ref(&ws),
+        "memory_list",
+        json!({}),
+    );
+
+    let home = fx_init.home_dir.clone();
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let mut handles = Vec::new();
+    for idx in 0..2 {
+        let home_c = home.clone();
+        let ws_c = ws.clone();
+        let b = barrier.clone();
+        handles.push(std::thread::spawn(move || {
+            let sess = format!("race-sess-{idx}");
+            let id = format!("race-entry-{idx}");
+            let args = json!({
+                "scope": "project",
+                "id": id,
+                "expectAbsent": true,
+                "note": { "name": id, "description": "race desc", "body": format!("body-{idx}") }
+            });
+            // Pre-issue binding via hook
+            let hook_req = json!({
+                "hookEventName": "PreToolUse",
+                "conversationId": sess,
+                "workspacePaths": [ws_c.to_string_lossy()],
+                "cwd": ws_c.to_string_lossy(),
+                "toolCall": { "id": format!("tc-{idx}"), "name": "memory_write", "args": args }
+            });
+            let (out_opt, _) = common::run_exe_with_timeout(
+                &["hook"],
+                &home_c,
+                None,
+                &hook_req,
+                std::time::Duration::from_secs(10),
+            );
+            let out = out_opt.expect("hook finished");
+            let hook_json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            let mut bound_args = args;
+            bound_args["_cuenibBinding"] = hook_json["overwrite"]["_cuenibBinding"].clone();
+
+            b.wait();
+            let mut child = std::process::Command::new(common::cuenib_exe())
+                .arg("mcp")
+                .env("USERPROFILE", &home_c)
+                .env("HOME", &home_c)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn mcp");
+            let mut stdin = child.stdin.take().unwrap();
+            let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+            use std::io::{BufRead, Write};
+            for msg in [
+                json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"race","version":"0.1.0"}}}),
+                json!({"jsonrpc":"2.0","method":"notifications/initialized","params":{}}),
+                json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"memory_write","arguments":bound_args,"_meta":{"antigravity.google/conversation_id":sess}}}),
+            ] {
+                writeln!(stdin, "{}", serde_json::to_string(&msg).unwrap()).unwrap();
+            }
+            stdin.flush().unwrap();
+            let mut line = String::new();
+            let mut resp = json!({});
+            while stdout.read_line(&mut line).unwrap() > 0 {
+                let v: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+                if v.get("id").and_then(|x| x.as_u64()) == Some(2) {
+                    resp = v;
+                    break;
+                }
+                line.clear();
+            }
+            drop(stdin);
+            let _ = child.wait();
+            let text = resp["result"]["content"][0]["text"].as_str().unwrap_or("{}");
+            serde_json::from_str::<serde_json::Value>(text).unwrap()
+        }));
+    }
+
+    for h in handles {
+        let r = h.join().unwrap();
+        assert_eq!(r["status"], "created", "{r}");
+    }
+
+    // Verify both entries readable and only one valid .workspace.json with no leftover .new-*
+    for idx in 0..2 {
+        let id = format!("race-entry-{idx}");
+        let rec = fx_init.call_bound(
+            "reader-sess",
+            std::slice::from_ref(&ws),
+            "memory_read",
+            json!({ "scope": "project", "id": id }),
+        );
+        assert_eq!(rec["body"], format!("body-{idx}"), "{rec}");
+    }
+    let projects_dir = fx_init.root_dir().join("projects");
+    let entries: Vec<_> = fs::read_dir(&projects_dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+        .collect();
+    assert_eq!(entries.len(), 1, "expected 1 project dir, got {entries:?}");
+    let ws_marker: serde_json::Value =
+        serde_json::from_slice(&fs::read(entries[0].path().join(".workspace.json")).unwrap())
+            .unwrap();
+    assert_eq!(ws_marker["version"], 2);
+}

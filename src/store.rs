@@ -104,6 +104,11 @@ where
         return Err(CuenibError::not_found("memory directory not found"));
     }
     let _lock = ScopeLock::acquire(&dir)?;
+    if input.scope == crate::contracts::Scope::Project
+        && let Some(path) = ctx.project.as_deref()
+    {
+        crate::scope::verify_project_dir(&dir, path)?;
+    }
     let _ = recover_orphaned_tx(&dir);
 
     let new_bytes =
@@ -345,6 +350,11 @@ pub fn forget(ctx: &Context, input: Forget) -> Result<Removal> {
         return Err(CuenibError::not_found("memory directory not found"));
     }
     let _lock = ScopeLock::acquire(&dir)?;
+    if input.scope == crate::contracts::Scope::Project
+        && let Some(path) = ctx.project.as_deref()
+    {
+        crate::scope::verify_project_dir(&dir, path)?;
+    }
     let _ = recover_orphaned_tx(&dir);
 
     let mut session = load_session_state(&root, &ctx.session);
@@ -488,6 +498,11 @@ pub fn restore(ctx: &Context, input: Restore) -> Result<Entry> {
         return Err(CuenibError::not_found("memory directory not found"));
     }
     let _lock = ScopeLock::acquire(&dir)?;
+    if input.scope == crate::contracts::Scope::Project
+        && let Some(path) = ctx.project.as_deref()
+    {
+        crate::scope::verify_project_dir(&dir, path)?;
+    }
     let _ = recover_orphaned_tx(&dir);
 
     let mut session = load_session_state(&root, &ctx.session);

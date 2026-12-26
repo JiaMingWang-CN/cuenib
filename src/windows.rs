@@ -1,26 +1,119 @@
 use crate::contracts::{CuenibError, Result};
 use crate::host::{random_hex, sha256_hex};
 use crate::scope::strip_verbatim_prefix;
+use std::cell::Cell;
 use std::ffi::OsStr;
 use std::fs;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, GENERIC_READ, GENERIC_WRITE,
-    GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, ERROR_LOCK_VIOLATION, GENERIC_READ,
+    GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_BEGIN, FILE_DISPOSITION_INFO, FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfo,
     FlushFileBuffers, GetFileInformationByHandle, GetFinalPathNameByHandleW,
-    LOCKFILE_EXCLUSIVE_LOCK, LockFileEx, MoveFileExW, OPEN_ALWAYS, OPEN_EXISTING, ReadFile,
-    SetEndOfFile, SetFileInformationByHandle, SetFilePointerEx, UnlockFileEx, VOLUME_NAME_DOS,
-    WriteFile,
+    LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, MoveFileExW, OPEN_ALWAYS,
+    OPEN_EXISTING, ReadFile, SetEndOfFile, SetFileInformationByHandle, SetFilePointerEx,
+    UnlockFileEx, VOLUME_NAME_DOS, WriteFile,
 };
 use windows_sys::Win32::System::IO::OVERLAPPED;
 
 const DELETE_ACCESS: u32 = 0x0001_0000;
+pub(crate) const REQUEST_LOCK_BUDGET_MS: u64 = 8_000;
+pub(crate) const SINGLE_LOCK_MAX_WAIT_MS: u64 = 3_000;
+
+thread_local! {
+    static LOCK_DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+struct DeadlineGuard {
+    prev: Option<Instant>,
+}
+
+impl Drop for DeadlineGuard {
+    fn drop(&mut self) {
+        LOCK_DEADLINE.with(|d| d.set(self.prev));
+    }
+}
+
+/// Runs a synchronous request within a shared monotonic lock-wait budget.
+/// Nested calls inherit the outer deadline; exiting restores the previous state.
+pub(crate) fn with_lock_budget<T>(run: impl FnOnce() -> T) -> T {
+    let prev = LOCK_DEADLINE.with(|d| {
+        let cur = d.get();
+        if cur.is_none() {
+            d.set(Some(
+                Instant::now() + Duration::from_millis(REQUEST_LOCK_BUDGET_MS),
+            ));
+        }
+        cur
+    });
+    let _guard = DeadlineGuard { prev };
+    run()
+}
+
+pub(crate) fn compute_lock_wait_ms(remaining_budget_ms: Option<u64>) -> u64 {
+    match remaining_budget_ms {
+        Some(rem) => rem.min(SINGLE_LOCK_MAX_WAIT_MS),
+        None => SINGLE_LOCK_MAX_WAIT_MS,
+    }
+}
+
+fn remaining_budget_ms() -> Option<u64> {
+    LOCK_DEADLINE.with(|d| {
+        d.get().map(|deadline| {
+            let now = Instant::now();
+            if now >= deadline {
+                0
+            } else {
+                let dur = deadline.duration_since(now);
+                u64::try_from(dur.as_millis()).unwrap_or(u64::MAX)
+            }
+        })
+    })
+}
+
+fn lock_file_bounded(handle: HANDLE, flags: u32, label: &str) -> Result<()> {
+    let wait_ms = compute_lock_wait_ms(remaining_budget_ms());
+    let lock_deadline = Instant::now() + Duration::from_millis(wait_ms);
+    let mut backoff_ms: u64 = 5;
+
+    loop {
+        unsafe {
+            let mut overlapped: OVERLAPPED = std::mem::zeroed();
+            let ok = LockFileEx(
+                handle,
+                flags | LOCKFILE_FAIL_IMMEDIATELY,
+                0,
+                u32::MAX,
+                u32::MAX,
+                &mut overlapped,
+            );
+            if ok != 0 {
+                return Ok(());
+            }
+            let code = GetLastError();
+            if code != ERROR_LOCK_VIOLATION {
+                return Err(CuenibError::io(format!(
+                    "failed to acquire {label} (win32 {code})"
+                )));
+            }
+        }
+        let now = Instant::now();
+        if now >= lock_deadline {
+            return Err(CuenibError::io(format!(
+                "{label} timed out; no changes were committed"
+            )));
+        }
+        let sleep_dur = Duration::from_millis(backoff_ms).min(lock_deadline.duration_since(now));
+        std::thread::sleep(sleep_dur);
+        backoff_ms = (backoff_ms * 2).min(25);
+    }
+}
 
 fn to_wide_null(path: &Path) -> Vec<u16> {
     // Rust fs supports extended paths; direct Win32 calls need the prefix too.
@@ -260,18 +353,9 @@ impl ScopeLock {
             if handle == INVALID_HANDLE_VALUE {
                 return Err(CuenibError::io("failed to open scope lock file"));
             }
-            let mut overlapped: OVERLAPPED = std::mem::zeroed();
-            let ok = LockFileEx(
-                handle,
-                LOCKFILE_EXCLUSIVE_LOCK,
-                0,
-                u32::MAX,
-                u32::MAX,
-                &mut overlapped,
-            );
-            if ok == 0 {
+            if let Err(err) = lock_file_bounded(handle, LOCKFILE_EXCLUSIVE_LOCK, "scope lock") {
                 CloseHandle(handle);
-                return Err(CuenibError::io("failed to acquire scope lock"));
+                return Err(err);
             }
             Ok(Self { handle })
         }
@@ -325,18 +409,9 @@ impl SessionLock {
             if handle == INVALID_HANDLE_VALUE {
                 return Err(CuenibError::io("failed to open session lock file"));
             }
-            let mut overlapped: OVERLAPPED = std::mem::zeroed();
-            let ok = LockFileEx(
-                handle,
-                LOCKFILE_EXCLUSIVE_LOCK,
-                0,
-                u32::MAX,
-                u32::MAX,
-                &mut overlapped,
-            );
-            if ok == 0 {
+            if let Err(err) = lock_file_bounded(handle, LOCKFILE_EXCLUSIVE_LOCK, "session lock") {
                 CloseHandle(handle);
-                return Err(CuenibError::io("failed to acquire session lock"));
+                return Err(err);
             }
             Ok(Self { handle })
         }
@@ -602,4 +677,19 @@ pub fn recover_orphaned_tx(dir: &Path) -> Result<usize> {
         }
     }
     Ok(recovered)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_lock_wait_caps_at_remaining_budget_and_3000ms() {
+        assert_eq!(compute_lock_wait_ms(Some(0)), 0);
+        assert_eq!(compute_lock_wait_ms(Some(1)), 1);
+        assert_eq!(compute_lock_wait_ms(Some(2999)), 2999);
+        assert_eq!(compute_lock_wait_ms(Some(3000)), 3000);
+        assert_eq!(compute_lock_wait_ms(Some(3001)), 3000);
+        assert_eq!(compute_lock_wait_ms(None), 3000);
+    }
 }

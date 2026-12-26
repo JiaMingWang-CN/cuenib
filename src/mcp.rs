@@ -98,46 +98,48 @@ impl CuenibServer {
     }
 
     fn dispatch(&self, name: &str, args: Value, meta: &Map<String, Value>) -> CallToolResponse {
-        if let Err(err) = crate::host::ensure_root_initialized()
-            && err.code == "ROOT_CONFLICT"
-        {
-            return Self::json_err(&err);
-        }
-        let bind_input = json!({
-            "toolName": name,
-            "arguments": args,
-            "_meta": meta,
-        });
-        let ctx = match bind(&bind_input) {
-            Ok(ctx) => ctx,
-            Err(err) => return Self::json_err(&err),
-        };
-        if let Some(obj) = args.as_object()
-            && (obj.contains_key("turbo") || obj.contains_key("approved"))
-        {
-            return Self::json_err(&CuenibError::invalid_input(
-                "forbidden authorization override field",
-            ));
-        }
-
-        let clean_args = strip_internal_fields(&args);
-        let root = match crate::host::ensure_root_initialized() {
-            Ok(root) => root,
-            Err(err) => return Self::json_err(&err),
-        };
-        let _session_lock = match crate::windows::SessionLock::acquire(&root, &ctx.session) {
-            Ok(lock) => lock,
-            Err(err) => return Self::json_err(&err),
-        };
-        match operations::execute(&ctx, name, &clean_args) {
-            Ok(val) => {
-                let is_mutation =
-                    matches!(name, "memory_write" | "memory_forget" | "memory_restore");
-                crate::host::record_tool_activity_locked(&root, &ctx.session, is_mutation);
-                Self::json_ok(val)
+        crate::windows::with_lock_budget(|| {
+            if let Err(err) = crate::host::ensure_root_initialized()
+                && err.code == "ROOT_CONFLICT"
+            {
+                return Self::json_err(&err);
             }
-            Err(err) => Self::json_err(&err),
-        }
+            let bind_input = json!({
+                "toolName": name,
+                "arguments": args,
+                "_meta": meta,
+            });
+            let ctx = match bind(&bind_input) {
+                Ok(ctx) => ctx,
+                Err(err) => return Self::json_err(&err),
+            };
+            if let Some(obj) = args.as_object()
+                && (obj.contains_key("turbo") || obj.contains_key("approved"))
+            {
+                return Self::json_err(&CuenibError::invalid_input(
+                    "forbidden authorization override field",
+                ));
+            }
+
+            let clean_args = strip_internal_fields(&args);
+            let root = match crate::host::ensure_root_initialized() {
+                Ok(root) => root,
+                Err(err) => return Self::json_err(&err),
+            };
+            let _session_lock = match crate::windows::SessionLock::acquire(&root, &ctx.session) {
+                Ok(lock) => lock,
+                Err(err) => return Self::json_err(&err),
+            };
+            match operations::execute(&ctx, name, &clean_args) {
+                Ok(val) => {
+                    let is_mutation =
+                        matches!(name, "memory_write" | "memory_forget" | "memory_restore");
+                    crate::host::record_tool_activity_locked(&root, &ctx.session, is_mutation);
+                    Self::json_ok(val)
+                }
+                Err(err) => Self::json_err(&err),
+            }
+        })
     }
 }
 
