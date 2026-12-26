@@ -7,7 +7,9 @@
 
 [English](README.en.md)
 
-Cuenib 是面向 Windows x64 的本地长期记忆插件，支持 Antigravity（AGY）Desktop / CLI 和 DeepSeek Harness（DSH `0.4.0-alpha.1`）。DSH Desktop 的标准（`standard`）、PTC（`ptc`）、极简（`minimal`）和创造（`cordis`）四种模式均已通过真实模型实测验证（[历史验证记录](docs/validation/2026-12-25-dsh-windows.md)对应 v0.2.0）；Desktop 与 CLI 双向互通仍未验证。[AGY 实机验收记录](docs/acceptance.md)对应 v0.1.0，v0.3.0 另经本机 Desktop 零记忆与跨会话实测验证。
+Cuenib 是面向 Windows x64 的本地长期记忆插件，支持 Antigravity（AGY）Desktop / CLI 和 DeepSeek Harness（DSH）。v0.3.2 的 DSH 插件支持 `0.4.0-alpha.1` 和 `0.4.0-alpha.2`。升级到 alpha.2 后，请将旧插件更新至 v0.3.2 并重启 DSH，无需设置版本豁免。
+
+[alpha.2 兼容性验证](docs/validation/2026-12-26-dsh-alpha2.md)使用真实 Headless 宿主和本地模拟模型。Desktop 四种模式的真实模型结果来自 [alpha.1 历史实测](docs/validation/2026-12-25-dsh-windows.md)，尚未在 alpha.2 重测。Desktop 与 CLI 双向互通仍未验证。另见 [AGY 实机验收](docs/acceptance.md)。
 
 > **从 v0.1.0 升级前请备份整个 AGY 记忆库。** v0.2.0 使用 v2 格式。遇到 v1 库会返回 `ROOT_CONFLICT`，保留原件，不自动迁移。需要继续使用旧库时请保留 v0.1.0。如要启用空白 v2 库，请先关闭 AGY 并将旧库移至其他位置。
 
@@ -25,7 +27,7 @@ Cuenib 是面向 Windows x64 的本地长期记忆插件，支持 Antigravity（
   - `projects/<项目标识>/`：按规范化后的完整工作区路径隔离，子目录和不同工作树各自独立
   - 每个作用域包含独立回收站 `.trash/`。
   - Cuenib 不会自动迁移或清理任何旧记忆库；遇到未知非空目录或未知格式版本会返回 `ROOT_CONFLICT` 并拒绝覆盖。
-- **DeepSeek Harness（DSH `0.4.0-alpha.1`）独立库**：
+- **DeepSeek Harness（DSH）独立库**：
   - 使用独立的原生 Cordis Host bundle（`@local/cuenib`，打包自 `plugin/dsh/`），通过短命私有管道调用随包的 `cuenib.exe dsh`。
   - 固定存储于当前用户的 `~/.dsh/cuenib/`（忽略 `DSH_HOME` 对记忆位置的影响），与 AGY 的 `~/.gemini/cuenib/` 在根标记、会话、票据、锁、缓存和回收站上完全隔离，无回退、无跨库共享。
   - 项目目录按规范化 Windows 完整工作区路径（v2 规则）隔离，子目录、另一工作树与移动后的新路径不共享原项目记忆。

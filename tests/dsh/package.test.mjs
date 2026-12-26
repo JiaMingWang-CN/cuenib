@@ -115,7 +115,7 @@ test('clean_install_tree', () => {
     );
     assert.equal(unpack.status, 0, unpack.stderr);
     const pkg = JSON.parse(readFileSync(path.join(extractDir, 'package.json'), 'utf8'));
-    assert.equal(pkg.engines.dsh, '0.4.0-alpha.1');
+    assert.equal(pkg.engines.dsh, '0.4.0-alpha.1 || 0.4.0-alpha.2');
 
     const verify = spawnSync(
       'pwsh',

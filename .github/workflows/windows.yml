@@ -70,4 +70,4 @@ jobs:
       - name: Host checks notice
         shell: pwsh
         run: |
-          Write-Host "NOTE: Real host checks (AGY Desktop & CLI interactive acceptance, DSH 0.4.0-alpha.1 Standard/Creation & CLI acceptance) require an isolated Windows account with AGY/DSH installed and are NOT marked as passed by CI."
+          Write-Host "NOTE: Real host checks (AGY Desktop & CLI interactive acceptance, DSH Desktop & CLI acceptance) require an isolated Windows account with AGY/DSH installed and are NOT marked as passed by CI."

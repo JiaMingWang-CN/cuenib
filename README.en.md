@@ -7,7 +7,9 @@
 
 [简体中文](README.md)
 
-Cuenib is a local long-term memory plugin for Antigravity (AGY) Desktop / CLI and DeepSeek Harness (DSH `0.4.0-alpha.1`) on Windows x64. DSH Desktop `standard`, `ptc`, `minimal`, and `cordis` modes have all been verified with live models ([earlier record](docs/validation/2026-12-25-dsh-windows.md) covers v0.2.0); two-way Desktop/CLI use remains unverified. [AGY live acceptance](docs/acceptance.md) covers v0.1.0, with v0.3.0 additionally tested live on Desktop for zero-memory saving and cross-session recall.
+Cuenib is a local long-term memory plugin for Antigravity (AGY) Desktop / CLI and DeepSeek Harness (DSH) on Windows x64. The v0.3.2 DSH plugin supports `0.4.0-alpha.1` and `0.4.0-alpha.2`. After upgrading to alpha.2, update the plugin to v0.3.2 and restart DSH. No version exemption is needed.
+
+[Compatibility checks on alpha.2](docs/validation/2026-12-26-dsh-alpha2.md) used the real Headless runtime with a local mock model. [Earlier live tests on alpha.1](docs/validation/2026-12-25-dsh-windows.md) covered four Desktop modes. These have yet to be repeated on alpha.2. Two-way Desktop/CLI use remains unverified. See also [AGY live acceptance](docs/acceptance.md).
 
 > **Upgrading from v0.1.0** — v0.2.0 uses storage format v2. Back up the full AGY store before upgrading. A v1 store triggers `ROOT_CONFLICT` and stays intact. There is no automatic migration. Keep using v0.1.0 to access v1 data, or close AGY and move the old store aside to start a fresh v2 store.
 
@@ -25,7 +27,7 @@ The goal is to carry personal preferences, project conventions and verified less
   - `projects/<project-id>/`: project memories isolated by canonical workspace path, including separate subdirectories and worktrees
   - Each scope has its own `.trash/` directory.
   - Cuenib never migrates or cleans up legacy memory stores; unknown non-empty roots or unsupported format versions return `ROOT_CONFLICT` without overwriting anything.
-- **DeepSeek Harness (DSH `0.4.0-alpha.1`) isolated store**:
+- **DeepSeek Harness (DSH) isolated store**:
   - Delivered as a separate native Cordis Host bundle (`@local/cuenib`, built from `plugin/dsh/`) invoking the bundled `cuenib.exe dsh` over a short-lived private stdin/stdout pipe.
   - Stored strictly under the current user's `~/.dsh/cuenib/` (ignoring `DSH_HOME`), completely isolated from AGY's `~/.gemini/cuenib/` across root markers, sessions, single-use tickets, locks, caches, and trash with no fallback or cross-store sharing.
   - Project scopes follow canonical full Windows workspace paths (v2 rules); subdirectories, linked worktrees, and moved paths do not inherit the original project's memories.
