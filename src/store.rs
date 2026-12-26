@@ -125,7 +125,15 @@ where
     let root = ensure_root_initialized()?;
     let dir = match (input.scope, ctx.project.as_deref()) {
         (crate::contracts::Scope::Project, Some(path)) if input.expect_absent => {
+            let _ = crate::windows::ensure_dir_chain_safe(
+                &root,
+                &["projects"],
+                CuenibError::root_conflict,
+            )?;
             crate::scope::project_dir(&root, path, true)?
+        }
+        (crate::contracts::Scope::Global, _) if input.expect_absent => {
+            crate::windows::ensure_dir_chain_safe(&root, &["global"], CuenibError::root_conflict)?
         }
         _ => scope_dir(&root, ctx.project.as_deref(), input.scope)?,
     };
@@ -138,7 +146,7 @@ where
     {
         crate::scope::verify_project_dir(&dir, path)?;
     }
-    let _ = recover_orphaned_tx(&dir);
+    recover_orphaned_tx(&dir)?;
     crate::windows::verify_existing_file_safe(&dir, &dir.join(".meta.json"))?;
 
     let new_bytes =
@@ -415,7 +423,7 @@ pub fn forget(ctx: &Context, input: Forget) -> Result<Removal> {
     {
         crate::scope::verify_project_dir(&dir, path)?;
     }
-    let _ = recover_orphaned_tx(&dir);
+    recover_orphaned_tx(&dir)?;
     crate::windows::verify_existing_file_safe(&dir, &dir.join(".meta.json"))?;
 
     let mut session = load_session_state(&root, &ctx.session);
@@ -578,7 +586,7 @@ pub fn restore(ctx: &Context, input: Restore) -> Result<RestoreResult> {
     {
         crate::scope::verify_project_dir(&dir, path)?;
     }
-    let _ = recover_orphaned_tx(&dir);
+    recover_orphaned_tx(&dir)?;
     crate::windows::verify_existing_file_safe(&dir, &dir.join(".meta.json"))?;
 
     let mut session = load_session_state(&root, &ctx.session);

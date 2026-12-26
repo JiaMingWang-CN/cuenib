@@ -65,11 +65,11 @@ if (-not (Test-Path -LiteralPath $exe)) {
 $tempBase = Join-Path ([System.IO.Path]::GetTempPath()) ("cuenib-bench-" + [System.Guid]::NewGuid().ToString("N"))
 $homeDir = Join-Path $tempBase "home"
 $wsDir = Join-Path $tempBase "ws"
-$globalDir = Join-Path $homeDir ".gemini\cuenib\global"
+$globalDir = Join-Path $homeDir ".cuenib\global"
 
 try {
   New-Item -ItemType Directory -Force -Path $homeDir, $wsDir, $globalDir | Out-Null
-  Set-Content -LiteralPath (Join-Path $homeDir ".gemini\cuenib\cuenib.root.json") -Value '{"format":"cuenib","version":2}' -Encoding utf8NoBOM
+  Set-Content -LiteralPath (Join-Path $homeDir ".cuenib\cuenib.root.json") -Value '{"format":"cuenib","version":2}' -Encoding utf8NoBOM
 
   for ($i = 1; $i -le 20; $i++) {
     $id = "sample-$('{0:D2}' -f $i)"

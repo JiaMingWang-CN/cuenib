@@ -113,7 +113,7 @@ pub(crate) fn verify_project_dir(dir: &Path, path: &str) -> Result<()> {
         ));
     }
     if dir.exists()
-        && fs::read(&marker)
+        && crate::windows::read_safe_file(dir, &marker)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
             .as_ref()

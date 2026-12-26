@@ -205,7 +205,7 @@ impl Fixture {
 
     #[allow(dead_code)]
     pub fn root_dir(&self) -> PathBuf {
-        self.home_dir.join(".gemini").join("cuenib")
+        self.home_dir.join(".cuenib")
     }
 
     pub fn hook(&self, payload: Value) -> Value {

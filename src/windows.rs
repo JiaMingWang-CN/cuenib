@@ -549,14 +549,12 @@ pub(crate) struct SessionLock {
 
 impl SessionLock {
     pub(crate) fn acquire(root: &Path, session_id: &str) -> Result<Self> {
-        let sessions_dir = root.join("runtime").join("sessions");
-        if crate::catalog::is_reparse_point(&sessions_dir) {
-            return Err(CuenibError::root_conflict(
-                "sessions runtime directory is a reparse point",
-            ));
-        }
-        fs::create_dir_all(&sessions_dir)
-            .map_err(|_| CuenibError::io("failed to create sessions directory for locking"))?;
+        let host_sub = crate::host::current_host_dir_name();
+        let sessions_dir = ensure_dir_chain_safe(
+            root,
+            &["runtime", host_sub, "sessions"],
+            CuenibError::root_conflict,
+        )?;
         let key = sha256_hex(session_id.as_bytes());
         let lock_path = sessions_dir.join(format!("{}.lock", &key[..32]));
         if crate::catalog::is_reparse_point(&lock_path) {
@@ -577,6 +575,10 @@ impl SessionLock {
             );
             if handle == INVALID_HANDLE_VALUE {
                 return Err(CuenibError::io("failed to open session lock file"));
+            }
+            if let Err(err) = validate_handle_safety(&sessions_dir, handle) {
+                CloseHandle(handle);
+                return Err(err);
             }
             if let Err(err) = lock_file_bounded(handle, LOCKFILE_EXCLUSIVE_LOCK, "session lock") {
                 CloseHandle(handle);
@@ -902,11 +904,91 @@ where
     Ok(actual_hash)
 }
 
+/// Ensures each directory segment under `base` exists and is a regular directory
+/// (not a reparse point). Stops immediately if any existing component is a link.
+pub(crate) fn ensure_dir_chain_safe(
+    base: &Path,
+    segments: &[&str],
+    link_err: fn(String) -> CuenibError,
+) -> Result<PathBuf> {
+    if crate::catalog::is_reparse_point(base) {
+        return Err(link_err("base directory is a reparse point".to_string()));
+    }
+    let mut cur = base.to_path_buf();
+    for seg in segments {
+        cur.push(seg);
+        if crate::catalog::is_reparse_point(&cur) {
+            return Err(link_err(format!("directory '{seg}' is a reparse point")));
+        }
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if !meta.is_dir() {
+                    return Err(link_err(format!("path '{seg}' is not a directory")));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if let Err(create_err) = fs::create_dir(&cur)
+                    && create_err.kind() != std::io::ErrorKind::AlreadyExists
+                {
+                    return Err(CuenibError::io(format!(
+                        "failed to create directory '{seg}': {create_err}"
+                    )));
+                }
+                if crate::catalog::is_reparse_point(&cur) {
+                    return Err(link_err(format!("directory '{seg}' is a reparse point")));
+                }
+            }
+            Err(err) => {
+                return Err(CuenibError::io(format!(
+                    "failed to inspect directory '{seg}': {err}"
+                )));
+            }
+        }
+    }
+    Ok(cur)
+}
+
+/// Reads a regular file inside `dir` after verifying on the open handle that it is
+/// not a reparse point, not hard-linked, and resolves inside `dir`.
+pub(crate) fn read_safe_file(dir: &Path, path: &Path) -> Result<Vec<u8>> {
+    if crate::catalog::is_reparse_point(dir) || crate::catalog::is_reparse_point(path) {
+        return Err(CuenibError::scope_denied(
+            "reparse points are not permitted",
+        ));
+    }
+    let wide = to_wide_null(path);
+    unsafe {
+        let handle = CreateFileW(
+            wide.as_ptr(),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        );
+        if handle == INVALID_HANDLE_VALUE {
+            let code = GetLastError();
+            return Err(CuenibError::io(format!(
+                "failed to open file safely (win32 {code})"
+            )));
+        }
+        let guarded = GuardedHandle { handle };
+        validate_handle_safety(dir, guarded.as_raw())?;
+        guarded.read_all()
+    }
+}
+
 /// Restores missing target files from orphaned `.tx-*.bak` (or `.tx-*.new`)
 /// transaction files without ever overwriting an existing valid target.
 pub fn recover_orphaned_tx(dir: &Path) -> Result<usize> {
     if !dir.exists() {
         return Ok(0);
+    }
+    if crate::catalog::is_reparse_point(dir) {
+        return Err(CuenibError::scope_denied(
+            "scope directory is a reparse point",
+        ));
     }
     let mut recovered = 0usize;
     let Ok(entries) = fs::read_dir(dir) else {
@@ -926,9 +1008,14 @@ pub fn recover_orphaned_tx(dir: &Path) -> Result<usize> {
         }
         let target = dir.join(target_name);
         if name.ends_with(".bak") || name.ends_with(".new") {
+            // Reject linked or hard-linked transaction files instead of reading/removing them.
+            verify_existing_file_safe(dir, &path)?;
             if !target.exists() {
-                let bytes = match fs::read(&path) {
+                let bytes = match read_safe_file(dir, &path) {
                     Ok(b) => b,
+                    Err(err) if err.code == "SCOPE_DENIED" || err.code == "UNSAFE_REPLACE" => {
+                        return Err(err);
+                    }
                     Err(_) => continue,
                 };
                 if exclusive_create_via_move(dir, &target, &bytes).is_ok() {
@@ -937,7 +1024,8 @@ pub fn recover_orphaned_tx(dir: &Path) -> Result<usize> {
                 }
             } else {
                 // Target already exists: do not overwrite it. Leave or clean only valid duplicates.
-                if let (Ok(t_bytes), Ok(j_bytes)) = (fs::read(&target), fs::read(&path))
+                if let (Ok(t_bytes), Ok(j_bytes)) =
+                    (read_safe_file(dir, &target), read_safe_file(dir, &path))
                     && !t_bytes.is_empty()
                     && sha256_hex(&t_bytes) == sha256_hex(&j_bytes)
                 {

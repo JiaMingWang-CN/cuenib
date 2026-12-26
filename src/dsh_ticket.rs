@@ -53,7 +53,7 @@ fn cleanup_expired_tickets(dir: &Path) {
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if !path.is_file() {
+        if crate::catalog::is_reparse_point(&path) || !path.is_file() {
             continue;
         }
         let Ok(meta) = entry.metadata() else {
@@ -81,14 +81,15 @@ pub(crate) fn issue_ticket(
     args: &Value,
 ) -> Result<String> {
     let root = ensure_root_initialized()?;
-    let tickets_dir = root.join("runtime").join("dsh-tickets");
-    if crate::catalog::is_reparse_point(&tickets_dir) {
-        return Err(CuenibError::root_conflict(
-            "dsh ticket directory is a reparse point",
-        ));
-    }
-    fs::create_dir_all(&tickets_dir)
-        .map_err(|_| CuenibError::io("failed to create runtime dsh-tickets directory"))?;
+    let tickets_dir = crate::windows::ensure_dir_chain_safe(
+        &root,
+        &[
+            "runtime",
+            crate::host::current_host_dir_name(),
+            "dsh-tickets",
+        ],
+        CuenibError::root_conflict,
+    )?;
 
     cleanup_expired_tickets(&tickets_dir);
 
@@ -131,13 +132,18 @@ pub(crate) fn consume_ticket(
     }
 
     let root = ensure_root_initialized()?;
-    let tickets_dir = root.join("runtime").join("dsh-tickets");
-    if crate::catalog::is_reparse_point(&tickets_dir) {
+    let host_rt = crate::host::runtime_dir(&root);
+    let tickets_dir = host_rt.join("dsh-tickets");
+    if crate::catalog::is_reparse_point(&root.join("runtime"))
+        || crate::catalog::is_reparse_point(&host_rt)
+        || crate::catalog::is_reparse_point(&tickets_dir)
+    {
         return Err(CuenibError::root_conflict(
             "dsh ticket directory is a reparse point",
         ));
     }
     let ticket_path = tickets_dir.join(format!("{ticket}.json"));
+    crate::windows::verify_existing_file_safe(&tickets_dir, &ticket_path)?;
     let claim_path = tickets_dir.join(format!(
         "{ticket}.claimed.{}",
         random_hex(8).unwrap_or_else(|_| std::process::id().to_string())
@@ -151,7 +157,7 @@ pub(crate) fn consume_ticket(
         ));
     }
 
-    let bytes = fs::read(&claim_path);
+    let bytes = crate::windows::read_safe_file(&tickets_dir, &claim_path);
     let _ = fs::remove_file(&claim_path);
     let bytes = bytes.map_err(|_| CuenibError::untrusted("failed to consume ticket"))?;
 

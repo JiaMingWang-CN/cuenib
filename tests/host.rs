@@ -100,6 +100,7 @@ fn missing_forged_replayed_and_tampered_bindings_are_untrusted() {
     let bind_path = fx
         .root_dir()
         .join("runtime")
+        .join("agy")
         .join("bindings")
         .join(format!("{token4}.json"));
     let mut rec: serde_json::Value =
@@ -288,10 +289,89 @@ fn agy_pre_tool_use_blocks_direct_writes_to_cuenib_root() {
         "workspacePaths": [ws.to_string_lossy()],
         "toolCall": {
             "name": "edit_file",
-            "args": { "Path": "~/.gemini/cuenib/global/direct.md" }
+            "args": { "Path": "~/.cuenib/global/direct.md" }
         }
     }));
     assert_eq!(d2["decision"], "deny", "expected deny for tilde path: {d2}");
+
+    // Both host runtimes under ~/.cuenib/runtime/ are blocked.
+    for rt in ["agy", "dsh"] {
+        let rt_target = fx
+            .root_dir()
+            .join("runtime")
+            .join(rt)
+            .join("sessions")
+            .join("s.json");
+        let dr = fx.hook(json!({
+            "hookEventName": "PreToolUse",
+            "conversationId": "sess-guard",
+            "workspacePaths": [ws.to_string_lossy()],
+            "toolCall": {
+                "name": "write_file",
+                "args": { "Path": rt_target.to_string_lossy(), "Content": "x" }
+            }
+        }));
+        assert_eq!(
+            dr["decision"], "deny",
+            "expected deny for runtime/{rt}: {dr}"
+        );
+    }
+
+    // Relative ../.cuenib/new.md path (non-existent target) is normalized and denied.
+    let rel_parent = fx.home_dir.join("work");
+    std::fs::create_dir_all(&rel_parent).unwrap();
+    let d_rel = fx.hook_in(
+        &rel_parent,
+        json!({
+            "hookEventName": "PreToolUse",
+            "conversationId": "sess-guard",
+            "cwd": rel_parent.to_string_lossy(),
+            "toolCall": {
+                "name": "write_file",
+                "args": { "Path": "../.cuenib/global/nonexistent.md", "Content": "x" }
+            }
+        }),
+    );
+    assert_eq!(
+        d_rel["decision"], "deny",
+        "expected deny for relative path: {d_rel}"
+    );
+
+    // Move target in apply_patch is denied.
+    let d_move = fx.hook(json!({
+        "hookEventName": "PreToolUse",
+        "conversationId": "sess-guard",
+        "workspacePaths": [ws.to_string_lossy()],
+        "toolCall": {
+            "name": "apply_patch",
+            "args": { "input": format!("*** Begin Patch\n*** Update File: normal.md\n*** Move to: {}\n*** End Patch", inside.to_string_lossy()) }
+        }
+    }));
+    assert_eq!(
+        d_move["decision"], "deny",
+        "expected deny for Move to target: {d_move}"
+    );
+
+    // Adjacent prefix dir and deprecated legacy dirs are no longer blocked by this guard.
+    for allowed_path in [
+        "~/.cuenib-other/global/ok.md",
+        "~/.gemini/cuenib/global/legacy.md",
+        "~/.dsh/cuenib/global/legacy.md",
+    ] {
+        let ok = fx.hook(json!({
+            "hookEventName": "PreToolUse",
+            "conversationId": "sess-guard",
+            "workspacePaths": [ws.to_string_lossy()],
+            "toolCall": {
+                "name": "edit_file",
+                "args": { "Path": allowed_path }
+            }
+        }));
+        assert!(
+            ok.get("decision").is_none(),
+            "should not block {allowed_path}: {ok}"
+        );
+    }
 
     let d3 = fx.hook(json!({
         "hookEventName": "PreToolUse",

@@ -487,8 +487,28 @@ test('dsh_blocks_direct_file_writes_to_cuenib_root', async () => {
     assert.ok(err1, 'direct write inside cuenib root must be denied');
     assert.match(err1.message, /禁止直接修改 Cuenib 记忆库目录/);
 
-    const err2 = await runGuard('edit', { path: '~/.dsh/cuenib/global/hack.md' });
+    const err2 = await runGuard('edit', { path: '~/.cuenib/global/hack.md' });
     assert.ok(err2, 'tilde write inside cuenib root must be denied');
+
+    for (const rt of ['agy', 'dsh']) {
+      const rtTarget = path.join(host.root, 'runtime', rt, 'sessions', 's.json');
+      const errRt = await runGuard('write', { file_path: rtTarget, content: 'x' });
+      assert.ok(errRt, `direct write inside runtime/${rt} must be denied`);
+    }
+
+    const errMove = await runGuard('apply_patch', {
+      input: `*** Begin Patch\n*** Update File: normal.md\n*** Move to: ${targetInside}\n*** End Patch`,
+    });
+    assert.ok(errMove, 'apply_patch Move to cuenib root must be denied');
+
+    for (const allowed of [
+      '~/.cuenib-other/global/ok.md',
+      '~/.gemini/cuenib/global/legacy.md',
+      '~/.dsh/cuenib/global/legacy.md',
+    ]) {
+      const okLegacy = await runGuard('edit', { path: allowed });
+      assert.equal(okLegacy, null, `must not block ${allowed}`);
+    }
 
     const relToRoot = path.relative(ws, targetInside);
     const err3 = await runGuard('write_file', { Path: relToRoot, Content: 'x' });

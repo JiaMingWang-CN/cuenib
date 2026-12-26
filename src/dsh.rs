@@ -276,7 +276,7 @@ fn handle_request(raw: &str) -> Result<Value> {
 }
 
 /// Runs one private DSH protocol v1 exchange over stdin/stdout.
-/// Locks this process to the isolated `~/.dsh/cuenib/` root before any file I/O.
+/// Locks this process to the DSH host identity (`~/.cuenib/runtime/dsh/`) before any file I/O.
 pub fn run() -> Result<()> {
     lock_dsh_host()?;
 

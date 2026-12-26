@@ -307,8 +307,26 @@ fn expand_home_prefix(raw: &str, home: &Path) -> String {
     trimmed.to_string()
 }
 
+fn normalize_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 fn normalize_for_guard(path: &Path) -> String {
-    let mut existing = path;
+    let lexical = normalize_lexical(path);
+    let mut existing = lexical.as_path();
     let mut tail = Vec::new();
     while !existing.exists() {
         let Some(name) = existing.file_name() else {
@@ -472,7 +490,7 @@ fn check_direct_cuenib_write(payload: &Value, raw_name: &str, tool_args: &Value)
     {
         return Some(json!({
             "decision": "deny",
-            "reason": "禁止直接修改 Cuenib 记忆库目录（~/.gemini/cuenib/）。请改用 Cuenib 工具（memory_list / memory_read / memory_write / memory_forget / memory_restore）操作；如工具为 Lazy，请先按宿主方式调用。"
+            "reason": "禁止直接修改 Cuenib 记忆库目录（~/.cuenib/）。请改用 Cuenib 工具（memory_list / memory_read / memory_write / memory_forget / memory_restore）操作；如工具为 Lazy，请先按宿主方式调用。"
         }));
     }
     None

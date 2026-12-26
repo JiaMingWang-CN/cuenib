@@ -24,10 +24,22 @@ pub(crate) enum HostKind {
 static HOST_KIND: OnceLock<HostKind> = OnceLock::new();
 
 pub(crate) fn current_host() -> HostKind {
-    *HOST_KIND.get().unwrap_or(&HostKind::Agy)
+    *HOST_KIND.get_or_init(|| HostKind::Agy)
 }
 
-/// Locks this process to the isolated DSH root (`~/.dsh/cuenib/`).
+pub(crate) fn current_host_dir_name() -> &'static str {
+    match current_host() {
+        HostKind::Agy => "agy",
+        HostKind::Dsh => "dsh",
+    }
+}
+
+/// Returns the isolated per-host runtime directory (`~/.cuenib/runtime/<host>/`).
+pub(crate) fn runtime_dir(root: &Path) -> PathBuf {
+    root.join("runtime").join(current_host_dir_name())
+}
+
+/// Locks this process to the DSH host identity (`runtime/dsh/`).
 /// Must be called before any storage I/O and cannot be changed once set.
 pub(crate) fn lock_dsh_host() -> Result<()> {
     match HOST_KIND.get() {
@@ -76,95 +88,85 @@ pub fn home_dir() -> Result<PathBuf> {
 }
 
 pub fn cuenib_root() -> Result<PathBuf> {
-    let home = home_dir()?;
-    Ok(match current_host() {
-        HostKind::Agy => home.join(".gemini").join("cuenib"),
-        HostKind::Dsh => home.join(".dsh").join("cuenib"),
-    })
+    Ok(home_dir()?.join(".cuenib"))
 }
 
-fn other_host_root(home: &Path) -> PathBuf {
-    match current_host() {
-        HostKind::Agy => home.join(".dsh").join("cuenib"),
-        HostKind::Dsh => home.join(".gemini").join("cuenib"),
+fn validate_existing_root_marker(root: &Path, marker_path: &Path) -> Result<()> {
+    if crate::catalog::is_reparse_point(root) || crate::catalog::is_reparse_point(marker_path) {
+        return Err(CuenibError::root_conflict(
+            "storage root or marker is a reparse point",
+        ));
     }
-}
-
-fn paths_overlap(a: &Path, b: &Path) -> bool {
-    let a_key = crate::scope::strip_verbatim_prefix(a)
-        .to_string_lossy()
-        .to_ascii_lowercase()
-        .trim_end_matches(['\\', '/'])
-        .to_string();
-    let b_key = crate::scope::strip_verbatim_prefix(b)
-        .to_string_lossy()
-        .to_ascii_lowercase()
-        .trim_end_matches(['\\', '/'])
-        .to_string();
-    a_key == b_key
-        || a_key.starts_with(&format!("{b_key}\\"))
-        || b_key.starts_with(&format!("{a_key}\\"))
+    let bytes = crate::windows::read_safe_file(root, marker_path).map_err(|err| {
+        if err.code == "SCOPE_DENIED" || err.code == "UNSAFE_REPLACE" {
+            CuenibError::root_conflict(format!("root marker link rejected: {}", err.message))
+        } else {
+            CuenibError::root_conflict("failed to read cuenib root marker")
+        }
+    })?;
+    let marker: RootMarker = serde_json::from_slice(&bytes)
+        .map_err(|_| CuenibError::root_conflict("invalid cuenib root marker"))?;
+    if marker.format != ROOT_FORMAT || marker.version != ROOT_VERSION {
+        return Err(CuenibError::root_conflict(
+            "unsupported cuenib storage root version",
+        ));
+    }
+    // Check existing top-level subdirectories are not reparse points without
+    // creating missing knowledge directories on read paths.
+    let host_dir = root.join("runtime").join(current_host_dir_name());
+    for sub in [
+        root.join("global"),
+        root.join("projects"),
+        root.join("runtime"),
+        host_dir,
+    ] {
+        if crate::catalog::is_reparse_point(&sub) {
+            return Err(CuenibError::root_conflict(
+                "storage root subdirectory is a reparse point",
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub fn ensure_root_initialized() -> Result<PathBuf> {
     let home = home_dir()?;
     let root = cuenib_root()?;
     let marker_path = root.join(ROOT_MARKER_FILE);
-    let parent = root.parent();
 
-    if parent.is_some_and(crate::catalog::is_reparse_point)
-        || crate::catalog::is_reparse_point(&root)
-        || crate::catalog::is_reparse_point(&marker_path)
-    {
+    // Do NOT reject `home` itself as a reparse point (Windows users may
+    // legitimately redirect USERPROFILE via an NTFS junction).
+    if crate::catalog::is_reparse_point(&root) || crate::catalog::is_reparse_point(&marker_path) {
         return Err(CuenibError::root_conflict(
-            "storage root, parent directory, or marker is a reparse point",
-        ));
-    }
-
-    let other_root = other_host_root(&home);
-    let resolved_root = if root.exists() {
-        fs::canonicalize(&root).ok()
-    } else if let Some(p) = parent
-        && p.exists()
-    {
-        fs::canonicalize(p)
-            .ok()
-            .and_then(|cp| root.file_name().map(|name| cp.join(name)))
-    } else {
-        None
-    };
-    let resolved_other = if other_root.exists() {
-        fs::canonicalize(&other_root).ok()
-    } else {
-        Some(other_root.clone())
-    };
-    if let (Some(rr), Some(ro)) = (resolved_root.as_deref(), resolved_other.as_deref())
-        && paths_overlap(rr, ro)
-    {
-        return Err(CuenibError::root_conflict(
-            "storage root overlaps with another host's memory root",
+            "storage root or marker is a reparse point",
         ));
     }
 
     if marker_path.exists() {
-        let bytes = fs::read(&marker_path)
-            .map_err(|_| CuenibError::root_conflict("failed to read cuenib root marker"))?;
-        let marker: RootMarker = serde_json::from_slice(&bytes)
-            .map_err(|_| CuenibError::root_conflict("invalid cuenib root marker"))?;
-        if marker.format != ROOT_FORMAT || marker.version != ROOT_VERSION {
-            return Err(CuenibError::root_conflict(
-                "unsupported cuenib storage root version",
-            ));
-        }
-        let global_dir = root.join("global");
-        if !global_dir.exists() {
-            fs::create_dir_all(&global_dir)
-                .map_err(|_| CuenibError::io("failed to create global memory directory"))?;
-        }
+        validate_existing_root_marker(&root, &marker_path)?;
         return Ok(root);
     }
 
-    if root.exists() {
+    if !root.exists()
+        && let Err(err) = fs::create_dir(&root)
+        && err.kind() != std::io::ErrorKind::AlreadyExists
+    {
+        return Err(CuenibError::io(format!(
+            "failed to create storage root: {err}"
+        )));
+    }
+    if crate::catalog::is_reparse_point(&root) {
+        return Err(CuenibError::root_conflict(
+            "storage root is a reparse point",
+        ));
+    }
+
+    // Re-check marker or non-empty contents before staging a temp marker in parent.
+    if marker_path.exists() {
+        validate_existing_root_marker(&root, &marker_path)?;
+        return Ok(root);
+    }
+    {
         let mut entries = fs::read_dir(&root)
             .map_err(|_| CuenibError::root_conflict("cannot inspect storage root"))?;
         if entries.next().is_some() {
@@ -174,45 +176,92 @@ pub fn ensure_root_initialized() -> Result<PathBuf> {
         }
     }
 
-    fs::create_dir_all(root.join("global"))
-        .map_err(|_| CuenibError::io("failed to initialize cuenib global directory"))?;
-    fs::create_dir_all(root.join("projects"))
-        .map_err(|_| CuenibError::io("failed to initialize cuenib projects directory"))?;
-    let runtime_sub = match current_host() {
-        HostKind::Agy => "bindings",
-        HostKind::Dsh => "dsh-tickets",
-    };
-    fs::create_dir_all(root.join("runtime").join(runtime_sub))
-        .map_err(|_| CuenibError::io("failed to initialize runtime credential directory"))?;
-    fs::create_dir_all(root.join("runtime").join("sessions"))
-        .map_err(|_| CuenibError::io("failed to initialize runtime sessions directory"))?;
-
     let marker = RootMarker {
         format: ROOT_FORMAT.to_string(),
         version: ROOT_VERSION,
     };
     let bytes = serde_json::to_vec_pretty(&marker)
         .map_err(|_| CuenibError::io("failed to serialize root marker"))?;
-    let tmp = root.join(format!(
-        "{ROOT_MARKER_FILE}.tmp.{}",
-        random_hex(8).unwrap_or_else(|_| std::process::id().to_string())
-    ));
-    let mut f = OpenOptions::new()
+    let nonce = random_hex(16)?;
+    // Stage temp marker OUTSIDE `root` (in its parent `home`) so an interrupted
+    // initializer never leaves `root` non-empty without a valid marker.
+    let tmp = home.join(format!(".cuenib.root.tmp-{nonce}"));
+    let write_res = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&tmp)
-        .map_err(|_| CuenibError::io("failed to write root marker temp file"))?;
-    f.write_all(&bytes)
-        .and_then(|_| f.sync_all())
-        .map_err(|_| CuenibError::io("failed to flush root marker"))?;
-    drop(f);
-    if fs::rename(&tmp, &marker_path).is_err() {
+        .and_then(|mut f| {
+            f.write_all(&bytes)?;
+            f.sync_all()
+        });
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp);
+        return Err(CuenibError::io("failed to write temp root marker"));
+    }
+
+    // Re-check root safety and emptiness right before exclusive publish.
+    if crate::catalog::is_reparse_point(&root) || crate::catalog::is_reparse_point(&marker_path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(CuenibError::root_conflict(
+            "storage root or marker is a reparse point",
+        ));
+    }
+    if marker_path.exists() {
+        let _ = fs::remove_file(&tmp);
+        validate_existing_root_marker(&root, &marker_path)?;
+        return Ok(root);
+    }
+    {
+        let mut entries = fs::read_dir(&root).map_err(|_| {
+            let _ = fs::remove_file(&tmp);
+            CuenibError::root_conflict("cannot inspect storage root")
+        })?;
+        if entries.next().is_some() {
+            let _ = fs::remove_file(&tmp);
+            if marker_path.exists() {
+                validate_existing_root_marker(&root, &marker_path)?;
+                return Ok(root);
+            }
+            return Err(CuenibError::root_conflict(
+                "storage root is non-empty and missing cuenib.root.json",
+            ));
+        }
+    }
+
+    if let Err(err) = crate::windows::move_exclusive(&tmp, &marker_path) {
         let _ = fs::remove_file(&tmp);
         if marker_path.exists() {
-            return ensure_root_initialized();
+            validate_existing_root_marker(&root, &marker_path)?;
+            return Ok(root);
         }
-        return Err(CuenibError::io("failed to finalize root marker"));
+        if let Ok(mut entries) = fs::read_dir(&root)
+            && entries.next().is_some()
+        {
+            return Err(CuenibError::root_conflict(
+                "storage root is non-empty and missing cuenib.root.json",
+            ));
+        }
+        return Err(err);
     }
+
+    let _ = crate::windows::ensure_dir_chain_safe(&root, &["global"], CuenibError::root_conflict)?;
+    let _ =
+        crate::windows::ensure_dir_chain_safe(&root, &["projects"], CuenibError::root_conflict)?;
+    let host_sub = current_host_dir_name();
+    let cred_sub = match current_host() {
+        HostKind::Agy => "bindings",
+        HostKind::Dsh => "dsh-tickets",
+    };
+    let _ = crate::windows::ensure_dir_chain_safe(
+        &root,
+        &["runtime", host_sub, cred_sub],
+        CuenibError::root_conflict,
+    )?;
+    let _ = crate::windows::ensure_dir_chain_safe(
+        &root,
+        &["runtime", host_sub, "sessions"],
+        CuenibError::root_conflict,
+    )?;
     Ok(root)
 }
 
@@ -307,9 +356,11 @@ pub fn issue_binding(
     args: &Value,
 ) -> Result<String> {
     let root = ensure_root_initialized()?;
-    let bindings_dir = root.join("runtime").join("bindings");
-    fs::create_dir_all(&bindings_dir)
-        .map_err(|_| CuenibError::io("failed to create runtime bindings directory"))?;
+    let bindings_dir = crate::windows::ensure_dir_chain_safe(
+        &root,
+        &["runtime", current_host_dir_name(), "bindings"],
+        CuenibError::root_conflict,
+    )?;
 
     cleanup_expired_bindings(&bindings_dir);
 
@@ -344,7 +395,7 @@ fn cleanup_expired_bindings(dir: &Path) {
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if !path.is_file() {
+        if crate::catalog::is_reparse_point(&path) || !path.is_file() {
             continue;
         }
         let Ok(meta) = entry.metadata() else {
@@ -402,8 +453,17 @@ pub fn bind(input: &Value) -> Result<Context> {
     }
 
     let root = ensure_root_initialized()?;
-    let bindings_dir = root.join("runtime").join("bindings");
+    let bindings_dir = runtime_dir(&root).join("bindings");
+    if crate::catalog::is_reparse_point(&root.join("runtime"))
+        || crate::catalog::is_reparse_point(&runtime_dir(&root))
+        || crate::catalog::is_reparse_point(&bindings_dir)
+    {
+        return Err(CuenibError::root_conflict(
+            "bindings runtime directory is a reparse point",
+        ));
+    }
     let binding_path = bindings_dir.join(format!("{token}.json"));
+    crate::windows::verify_existing_file_safe(&bindings_dir, &binding_path)?;
     let claim_path = bindings_dir.join(format!(
         "{token}.claimed.{}",
         random_hex(8).unwrap_or_else(|_| std::process::id().to_string())
@@ -416,7 +476,7 @@ pub fn bind(input: &Value) -> Result<Context> {
         ));
     }
 
-    let bytes = fs::read(&claim_path);
+    let bytes = crate::windows::read_safe_file(&bindings_dir, &claim_path);
     let _ = fs::remove_file(&claim_path);
     let bytes = bytes.map_err(|_| CuenibError::untrusted("failed to consume binding token"))?;
 
@@ -624,45 +684,40 @@ pub fn record_tool_activity(session_id: &str, is_mutation: bool) {
 
 pub fn session_state_path(root: &Path, session_id: &str) -> PathBuf {
     let key = sha256_hex(session_id.as_bytes());
-    root.join("runtime")
+    runtime_dir(root)
         .join("sessions")
         .join(format!("{}.json", &key[..32]))
 }
 
 pub fn load_session_state(root: &Path, session_id: &str) -> SessionState {
+    let dir = runtime_dir(root).join("sessions");
     let path = session_state_path(root, session_id);
-    fs::read(&path)
+    if crate::catalog::is_reparse_point(&root.join("runtime"))
+        || crate::catalog::is_reparse_point(&runtime_dir(root))
+        || crate::catalog::is_reparse_point(&dir)
+        || crate::catalog::is_reparse_point(&path)
+    {
+        return SessionState::default();
+    }
+    crate::windows::read_safe_file(&dir, &path)
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default()
 }
 
 pub(crate) fn try_save_session_state(root: &Path, session_id: &str, state: &SessionState) -> bool {
-    let dir = root.join("runtime").join("sessions");
-    if fs::create_dir_all(&dir).is_err() {
+    let Ok(dir) = crate::windows::ensure_dir_chain_safe(
+        root,
+        &["runtime", current_host_dir_name(), "sessions"],
+        CuenibError::root_conflict,
+    ) else {
         return false;
-    }
+    };
     let path = session_state_path(root, session_id);
     let Ok(bytes) = serde_json::to_vec(state) else {
         return false;
     };
-    let tmp = dir.join(format!(
-        "{}.tmp.{}",
-        sha256_hex(session_id.as_bytes())
-            .chars()
-            .take(12)
-            .collect::<String>(),
-        random_hex(4).unwrap_or_else(|_| std::process::id().to_string())
-    ));
-    if fs::write(&tmp, bytes).is_err() {
-        let _ = fs::remove_file(&tmp);
-        return false;
-    }
-    if fs::rename(&tmp, &path).is_err() {
-        let _ = fs::remove_file(&tmp);
-        return false;
-    }
-    true
+    crate::windows::write_safe_replace(&dir, &path, &bytes).is_ok()
 }
 
 pub fn save_session_state(root: &Path, session_id: &str, state: &SessionState) {

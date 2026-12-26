@@ -474,6 +474,7 @@ fn reader_does_not_publish_partial_catalog() {
     let sess_lock_path = fx
         .root_dir()
         .join("runtime")
+        .join("agy")
         .join("sessions")
         .join(format!("{}.lock", &key[..32]));
     let g_lock = common::TestFileLock::acquire_exclusive(&global_lock_path);

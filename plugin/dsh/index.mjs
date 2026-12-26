@@ -138,7 +138,7 @@ function isDirectCuenibWrite(exec, tracker) {
   if (targets.length === 0) return false;
 
   const home = resolveDshHome();
-  const rootNorm = normalizePathForGuard(path.join(home, '.dsh', 'cuenib'));
+  const rootNorm = normalizePathForGuard(path.join(home, '.cuenib'));
   let baseDir = process.cwd();
   if (exec?.agent) {
     try {
@@ -233,7 +233,7 @@ export async function apply(ctx) {
       return {
         kind: 'deny',
         reason:
-          '禁止直接修改 Cuenib 记忆库目录（~/.dsh/cuenib/）。请改用 Cuenib 工具（memory_list / memory_read / memory_write / memory_forget / memory_restore；若在 run_code 模式下请调用 await tools.memory_*）操作。',
+          '禁止直接修改 Cuenib 记忆库目录（~/.cuenib/）。请改用 Cuenib 工具（memory_list / memory_read / memory_write / memory_forget / memory_restore；若在 run_code 模式下请调用 await tools.memory_*）操作。',
       };
     }
     if (!ENABLED_TOOLS.has(exec?.name)) {

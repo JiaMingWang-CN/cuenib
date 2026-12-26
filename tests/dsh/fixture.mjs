@@ -39,8 +39,9 @@ export async function openHost(options = {}) {
   const dshHomeDir = path.join(baseDir, 'custom dsh home');
   const bundleDir = path.join(baseDir, 'bundle 插件');
   const binDir = path.join(bundleDir, 'bin');
-  const root = path.join(homeDir, '.dsh', 'cuenib');
-  const agyRoot = path.join(homeDir, '.gemini', 'cuenib');
+  const root = path.join(homeDir, '.cuenib');
+  const legacyAgyRoot = path.join(homeDir, '.gemini', 'cuenib');
+  const legacyDshRoot = path.join(homeDir, '.dsh', 'cuenib');
 
   mkdirSync(homeDir, { recursive: true });
   mkdirSync(dshHomeDir, { recursive: true });
@@ -250,8 +251,8 @@ export async function openHost(options = {}) {
   const initRoot = (targetRoot = root) => {
     mkdirSync(path.join(targetRoot, 'global'), { recursive: true });
     mkdirSync(path.join(targetRoot, 'projects'), { recursive: true });
-    mkdirSync(path.join(targetRoot, 'runtime', 'dsh-tickets'), { recursive: true });
-    mkdirSync(path.join(targetRoot, 'runtime', 'sessions'), { recursive: true });
+    mkdirSync(path.join(targetRoot, 'runtime', 'dsh', 'dsh-tickets'), { recursive: true });
+    mkdirSync(path.join(targetRoot, 'runtime', 'dsh', 'sessions'), { recursive: true });
     writeFileSync(
       path.join(targetRoot, 'cuenib.root.json'),
       JSON.stringify({ format: 'cuenib', version: 2 }),
@@ -283,7 +284,8 @@ export async function openHost(options = {}) {
     dshHomeDir,
     bundleDir,
     root,
-    agyRoot,
+    agyRoot: legacyAgyRoot,
+    dshLegacyRoot: legacyDshRoot,
     ctx,
     tools,
     call,

@@ -1046,7 +1046,7 @@ fn agy_readonly_session_state_stops_optional_reminders_and_cleans_temp_files() {
     let mut fx = Fixture::new("agy-readonly-state");
     let ws = fx.base_dir.join("ws-ro");
     fs::create_dir_all(&ws).unwrap();
-    let sessions_dir = fx.root_dir().join("runtime").join("sessions");
+    let sessions_dir = fx.root_dir().join("runtime").join("agy").join("sessions");
 
     let steps_init = json!([
         { "title": "步骤甲", "status": "in_progress" },
@@ -1332,6 +1332,7 @@ fn busy_plan_preserves_delivery() {
     let lock_path = fx
         .root_dir()
         .join("runtime")
+        .join("agy")
         .join("sessions")
         .join(format!("{}.lock", &key[..32]));
     let lock = common::TestFileLock::acquire_exclusive(&lock_path);

@@ -733,6 +733,7 @@ fn busy_session_times_out() {
     let lock_path = fx
         .root_dir()
         .join("runtime")
+        .join("agy")
         .join("sessions")
         .join(format!("{}.lock", &key[..32]));
     let lock = common::TestFileLock::acquire_exclusive(&lock_path);
