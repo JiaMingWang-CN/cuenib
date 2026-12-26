@@ -779,6 +779,16 @@ pub(crate) fn verify_existing_file_safe(dir: &Path, target: &Path) -> Result<()>
 /// Atomically replaces `target` inside `dir` via an exclusively created, flushed
 /// temp file. Refuses to replace reparse points, hard links, or paths outside `dir`.
 pub(crate) fn write_safe_replace(dir: &Path, target: &Path, bytes: &[u8]) -> Result<()> {
+    write_safe_replace_inner(dir, target, bytes, true)
+}
+
+/// Same link/hardlink/containment safety checks as [`write_safe_replace`], without
+/// forcing `sync_all()` or `MOVEFILE_WRITE_THROUGH` for ephemeral runtime state.
+pub(crate) fn write_safe_replace_ephemeral(dir: &Path, target: &Path, bytes: &[u8]) -> Result<()> {
+    write_safe_replace_inner(dir, target, bytes, false)
+}
+
+fn write_safe_replace_inner(dir: &Path, target: &Path, bytes: &[u8], flush: bool) -> Result<()> {
     if crate::catalog::is_reparse_point(dir) || crate::catalog::is_reparse_point(target) {
         return Err(CuenibError::scope_denied(
             "reparse points are not permitted",
@@ -803,18 +813,27 @@ pub(crate) fn write_safe_replace(dir: &Path, target: &Path, bytes: &[u8]) -> Res
         .and_then(|n| n.to_str())
         .unwrap_or("file");
     let tmp = dir.join(format!("{file_name}.tmp-{nonce}"));
-    write_and_fsync(&tmp, bytes)?;
+    if flush {
+        write_and_fsync(&tmp, bytes)?;
+    } else {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|_| CuenibError::io("failed to create temporary state file"))?;
+        std::io::Write::write_all(&mut f, bytes)
+            .map_err(|_| CuenibError::io("failed to write temporary state file"))?;
+    }
 
     let res = if exists {
         let src_w = to_wide_null(&tmp);
         let dst_w = to_wide_null(target);
-        let ok = unsafe {
-            MoveFileExW(
-                src_w.as_ptr(),
-                dst_w.as_ptr(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            )
+        let flags = if flush {
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
+        } else {
+            MOVEFILE_REPLACE_EXISTING
         };
+        let ok = unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), flags) };
         if ok == 0 {
             let code = unsafe { GetLastError() };
             Err(CuenibError::io(format!(

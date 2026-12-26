@@ -717,7 +717,7 @@ pub(crate) fn try_save_session_state(root: &Path, session_id: &str, state: &Sess
     let Ok(bytes) = serde_json::to_vec(state) else {
         return false;
     };
-    crate::windows::write_safe_replace(&dir, &path, &bytes).is_ok()
+    crate::windows::write_safe_replace_ephemeral(&dir, &path, &bytes).is_ok()
 }
 
 pub fn save_session_state(root: &Path, session_id: &str, state: &SessionState) {
