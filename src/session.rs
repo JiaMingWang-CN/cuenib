@@ -1,12 +1,13 @@
 use crate::contracts::{Context, Entry, Result};
 use crate::host::{
-    PendingTaskCandidate, ensure_root_initialized, load_session_state, save_session_state,
-    sha256_hex, try_save_session_state,
+    PendingTaskCandidate, SessionState, ensure_root_initialized, load_session_state,
+    save_session_state, sha256_hex, try_save_session_state,
 };
 use crate::index::{MAX_INDEX_BYTES, catalog_digest, page};
 use crate::windows::SessionLock;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 
 const AGY_REMINDER_INTERVAL_TURNS: u32 = 8;
 const AGY_LONG_LOOP_INVOCATION: u64 = 10;
@@ -512,6 +513,44 @@ pub struct DeliveryOutcome {
     pub pending: Option<PendingDelivery>,
 }
 
+/// Holds `SessionLock` and the in-memory `SessionState` across hook stdout flush
+/// so confirmation writes immediately without re-opening or re-reading the just-written
+/// session file. Dropping without calling [`Self::confirm`] releases the lock cleanly
+/// while leaving `pending_delivery = true` on disk for crash recovery.
+pub(crate) struct LockedDelivery {
+    root: PathBuf,
+    session_id: String,
+    _lock: SessionLock,
+    state: SessionState,
+    pending: PendingDelivery,
+}
+
+impl LockedDelivery {
+    pub(crate) fn confirm(mut self) -> Result<()> {
+        apply_confirmed_delivery(&mut self.state, &self.pending);
+        if !try_save_session_state(&self.root, &self.session_id, &self.state) {
+            return Err(crate::contracts::CuenibError::io(
+                "failed to persist confirmed delivery state",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn apply_confirmed_delivery(state: &mut SessionState, pending: &PendingDelivery) {
+    state.project = pending.project.clone();
+    state.delivered_digest = Some(pending.digest.clone());
+    state.delivered_entries = pending.entries_map.clone();
+    state.pending_delivery = false;
+    state.pending_delivery_id = None;
+    state.pending_project = None;
+    state.turns_since_reminder = 0;
+    state.long_loop_reminded = false;
+    if pending.reminded_steps.is_some() {
+        state.last_reminded_steps = pending.reminded_steps;
+    }
+}
+
 /// Computes the PreInvocation catalog delivery message for the current session.
 ///
 /// Marks `pending_delivery = true` before returning a message so that if the
@@ -526,6 +565,7 @@ pub fn plan_delivery(
     plan_agy_delivery(ctx, entries, invocation_num, None, 0, None, false)
 }
 
+#[allow(dead_code)]
 pub(crate) fn plan_agy_delivery(
     ctx: &Context,
     entries: &[Entry],
@@ -535,6 +575,27 @@ pub(crate) fn plan_agy_delivery(
     last_user_input: Option<&str>,
     is_subagent: bool,
 ) -> Result<DeliveryOutcome> {
+    plan_agy_delivery_locked(
+        ctx,
+        entries,
+        invocation_num,
+        initial_num_steps,
+        diagnostic_count,
+        last_user_input,
+        is_subagent,
+    )
+    .map(|(outcome, _)| outcome)
+}
+
+pub(crate) fn plan_agy_delivery_locked(
+    ctx: &Context,
+    entries: &[Entry],
+    invocation_num: Option<u64>,
+    initial_num_steps: Option<u64>,
+    diagnostic_count: usize,
+    last_user_input: Option<&str>,
+    is_subagent: bool,
+) -> Result<(DeliveryOutcome, Option<LockedDelivery>)> {
     let root = ensure_root_initialized()?;
     let first_step = invocation_num.unwrap_or(0) == 0;
 
@@ -579,10 +640,13 @@ pub(crate) fn plan_agy_delivery(
                 && invocation_num.is_some_and(|inv| inv >= AGY_LONG_LOOP_INVOCATION)));
 
     if !needs_catalog && !project_changed && !is_new_turn_probe && !needs_mid_turn_work {
-        return Ok(DeliveryOutcome {
-            message: None,
-            pending: None,
-        });
+        return Ok((
+            DeliveryOutcome {
+                message: None,
+                pending: None,
+            },
+            None,
+        ));
     }
 
     let _lock = SessionLock::acquire(&root, &ctx.session)?;
@@ -630,10 +694,20 @@ pub(crate) fn plan_agy_delivery(
             ));
         }
 
-        return Ok(DeliveryOutcome {
-            message: Some(message),
-            pending: Some(pending),
-        });
+        let locked = LockedDelivery {
+            root,
+            session_id: ctx.session.clone(),
+            _lock,
+            state,
+            pending: pending.clone(),
+        };
+        return Ok((
+            DeliveryOutcome {
+                message: Some(message),
+                pending: Some(pending),
+            },
+            Some(locked),
+        ));
     }
 
     let mut dirty = false;
@@ -667,10 +741,13 @@ pub(crate) fn plan_agy_delivery(
                     if last_user_input.is_some_and(matches_suppression) {
                         state.task.turn_suppressed = true;
                         save_session_state(&root, &ctx.session, &state);
-                        return Ok(DeliveryOutcome {
-                            message: None,
-                            pending: None,
-                        });
+                        return Ok((
+                            DeliveryOutcome {
+                                message: None,
+                                pending: None,
+                            },
+                            None,
+                        ));
                     }
                     if is_new_input && last_user_input.is_some_and(matches_correction) {
                         state.turns_since_reminder = 0;
@@ -679,10 +756,13 @@ pub(crate) fn plan_agy_delivery(
                         } else {
                             None
                         };
-                        return Ok(DeliveryOutcome {
-                            message: msg,
-                            pending: None,
-                        });
+                        return Ok((
+                            DeliveryOutcome {
+                                message: msg,
+                                pending: None,
+                            },
+                            None,
+                        ));
                     }
                     state.turns_since_reminder = state.turns_since_reminder.saturating_add(1);
                     if state.turns_since_reminder >= AGY_REMINDER_INTERVAL_TURNS {
@@ -692,17 +772,23 @@ pub(crate) fn plan_agy_delivery(
                         } else {
                             None
                         };
-                        return Ok(DeliveryOutcome {
-                            message: msg,
-                            pending: None,
-                        });
+                        return Ok((
+                            DeliveryOutcome {
+                                message: msg,
+                                pending: None,
+                            },
+                            None,
+                        ));
                     }
                 }
                 save_session_state(&root, &ctx.session, &state);
-                return Ok(DeliveryOutcome {
-                    message: None,
-                    pending: None,
-                });
+                return Ok((
+                    DeliveryOutcome {
+                        message: None,
+                        pending: None,
+                    },
+                    None,
+                ));
             }
         } else if let Some(inv) = invocation_num {
             if state.task.progress_anchor_pending {
@@ -748,10 +834,13 @@ pub(crate) fn plan_agy_delivery(
                     } else {
                         None
                     };
-                    return Ok(DeliveryOutcome {
-                        message: msg,
-                        pending: None,
-                    });
+                    return Ok((
+                        DeliveryOutcome {
+                            message: msg,
+                            pending: None,
+                        },
+                        None,
+                    ));
                 }
 
                 if candidate == Some(PendingTaskCandidate::Stage)
@@ -772,10 +861,13 @@ pub(crate) fn plan_agy_delivery(
                     } else {
                         None
                     };
-                    return Ok(DeliveryOutcome {
-                        message: msg,
-                        pending: None,
-                    });
+                    return Ok((
+                        DeliveryOutcome {
+                            message: msg,
+                            pending: None,
+                        },
+                        None,
+                    ));
                 }
 
                 let stall_eligible = if state.task.has_checklist() {
@@ -806,10 +898,13 @@ pub(crate) fn plan_agy_delivery(
                     } else {
                         None
                     };
-                    return Ok(DeliveryOutcome {
-                        message: msg,
-                        pending: None,
-                    });
+                    return Ok((
+                        DeliveryOutcome {
+                            message: msg,
+                            pending: None,
+                        },
+                        None,
+                    ));
                 }
             }
         }
@@ -819,10 +914,13 @@ pub(crate) fn plan_agy_delivery(
         save_session_state(&root, &ctx.session, &state);
     }
 
-    Ok(DeliveryOutcome {
-        message: None,
-        pending: None,
-    })
+    Ok((
+        DeliveryOutcome {
+            message: None,
+            pending: None,
+        },
+        None,
+    ))
 }
 
 /// Clears `pending_delivery` and records the delivered catalog digest after stdout flush.
@@ -838,17 +936,7 @@ pub fn confirm_delivery(session_id: &str, pending: &PendingDelivery) -> Result<(
     if !matches {
         return Ok(());
     }
-    state.project = pending.project.clone();
-    state.delivered_digest = Some(pending.digest.clone());
-    state.delivered_entries = pending.entries_map.clone();
-    state.pending_delivery = false;
-    state.pending_delivery_id = None;
-    state.pending_project = None;
-    state.turns_since_reminder = 0;
-    state.long_loop_reminded = false;
-    if pending.reminded_steps.is_some() {
-        state.last_reminded_steps = pending.reminded_steps;
-    }
+    apply_confirmed_delivery(&mut state, pending);
     if !try_save_session_state(&root, session_id, &state) {
         return Err(crate::contracts::CuenibError::io(
             "failed to persist confirmed delivery state",

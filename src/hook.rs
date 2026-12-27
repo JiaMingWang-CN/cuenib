@@ -1,7 +1,7 @@
 use crate::contracts::{BINDING_FIELD, Result};
 use crate::host::{issue_binding, normalize_tool_name};
 use crate::scope::resolve_project;
-use crate::session::PendingDelivery;
+use crate::session::LockedDelivery;
 use serde_json::{Map, Value, json};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -31,9 +31,10 @@ pub fn run() -> Result<()> {
             .map_err(|e| {
                 crate::contracts::CuenibError::io(format!("failed to write stdout: {e}"))
             })?;
+        drop(stdout);
 
-        if let Some((session_id, pending)) = confirm {
-            let _ = crate::session::confirm_delivery(&session_id, &pending);
+        if let Some(locked) = confirm {
+            let _ = locked.confirm();
         }
         Ok(())
     })
@@ -42,16 +43,14 @@ pub fn run() -> Result<()> {
 pub fn handle_event(payload: &Value) -> Result<Value> {
     crate::windows::with_lock_budget(|| {
         let (output, confirm) = handle_event_with_confirm(payload)?;
-        if let Some((session_id, pending)) = confirm {
-            crate::session::confirm_delivery(&session_id, &pending)?;
+        if let Some(locked) = confirm {
+            locked.confirm()?;
         }
         Ok(output)
     })
 }
 
-fn handle_event_with_confirm(
-    payload: &Value,
-) -> Result<(Value, Option<(String, PendingDelivery)>)> {
+fn handle_event_with_confirm(payload: &Value) -> Result<(Value, Option<LockedDelivery>)> {
     let event = payload
         .get("hookEventName")
         .and_then(|v| v.as_str())
@@ -196,7 +195,7 @@ fn io_unavailable_notice(message: &str) -> Value {
     })
 }
 
-fn handle_pre_invocation(payload: &Value) -> Result<(Value, Option<(String, PendingDelivery)>)> {
+fn handle_pre_invocation(payload: &Value) -> Result<(Value, Option<LockedDelivery>)> {
     let session_id = payload
         .get("conversationId")
         .and_then(|v| v.as_str())
@@ -241,7 +240,7 @@ fn handle_pre_invocation(payload: &Value) -> Result<(Value, Option<(String, Pend
     let initial_num_steps = payload.get("initialNumSteps").and_then(|v| v.as_u64());
     let last_user_input = payload.get("lastUserInput").and_then(Value::as_str);
     let is_subagent = is_subagent_payload(payload);
-    let outcome = match crate::session::plan_agy_delivery(
+    let (outcome, locked) = match crate::session::plan_agy_delivery_locked(
         &ctx,
         &scan.entries,
         invocation_num,
@@ -250,7 +249,7 @@ fn handle_pre_invocation(payload: &Value) -> Result<(Value, Option<(String, Pend
         last_user_input,
         is_subagent,
     ) {
-        Ok(outcome) => outcome,
+        Ok(pair) => pair,
         Err(err) if err.code == "IO_ERROR" => {
             return Ok((io_unavailable_notice(&err.message), None));
         }
@@ -266,7 +265,7 @@ fn handle_pre_invocation(payload: &Value) -> Result<(Value, Option<(String, Pend
                     }
                 }]
             }),
-            outcome.pending.map(|p| (session_id.to_string(), p)),
+            locked,
         )),
         None => Ok((json!({}), None)),
     }

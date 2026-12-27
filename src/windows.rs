@@ -15,8 +15,8 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_BEGIN, FILE_DISPOSITION_INFO, FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfo,
-    FlushFileBuffers, GetFileInformationByHandle, GetFinalPathNameByHandleW,
+    FILE_BEGIN, FILE_DISPOSITION_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FileDispositionInfo, FlushFileBuffers, GetFileInformationByHandle, GetFinalPathNameByHandleW,
     LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, MOVEFILE_REPLACE_EXISTING,
     MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_ALWAYS, OPEN_EXISTING, ReadFile, SetEndOfFile,
     SetFileInformationByHandle, SetFilePointerEx, UnlockFileEx, VOLUME_NAME_DOS, WriteFile,
@@ -24,6 +24,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::IO::OVERLAPPED;
 
 const DELETE_ACCESS: u32 = 0x0001_0000;
+const FILE_READ_ATTRIBUTES: u32 = 0x0080;
 pub(crate) const REQUEST_LOCK_BUDGET_MS: u64 = 8_000;
 pub(crate) const SINGLE_LOCK_MAX_WAIT_MS: u64 = 3_000;
 
@@ -757,8 +758,8 @@ pub(crate) fn verify_existing_file_safe(dir: &Path, target: &Path) -> Result<()>
     unsafe {
         let handle = CreateFileW(
             wide.as_ptr(),
-            GENERIC_READ,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             std::ptr::null(),
             OPEN_EXISTING,
             FILE_ATTRIBUTE_NORMAL,
@@ -779,16 +780,6 @@ pub(crate) fn verify_existing_file_safe(dir: &Path, target: &Path) -> Result<()>
 /// Atomically replaces `target` inside `dir` via an exclusively created, flushed
 /// temp file. Refuses to replace reparse points, hard links, or paths outside `dir`.
 pub(crate) fn write_safe_replace(dir: &Path, target: &Path, bytes: &[u8]) -> Result<()> {
-    write_safe_replace_inner(dir, target, bytes, true)
-}
-
-/// Same link/hardlink/containment safety checks as [`write_safe_replace`], without
-/// forcing `sync_all()` or `MOVEFILE_WRITE_THROUGH` for ephemeral runtime state.
-pub(crate) fn write_safe_replace_ephemeral(dir: &Path, target: &Path, bytes: &[u8]) -> Result<()> {
-    write_safe_replace_inner(dir, target, bytes, false)
-}
-
-fn write_safe_replace_inner(dir: &Path, target: &Path, bytes: &[u8], flush: bool) -> Result<()> {
     if crate::catalog::is_reparse_point(dir) || crate::catalog::is_reparse_point(target) {
         return Err(CuenibError::scope_denied(
             "reparse points are not permitted",
@@ -813,27 +804,18 @@ fn write_safe_replace_inner(dir: &Path, target: &Path, bytes: &[u8], flush: bool
         .and_then(|n| n.to_str())
         .unwrap_or("file");
     let tmp = dir.join(format!("{file_name}.tmp-{nonce}"));
-    if flush {
-        write_and_fsync(&tmp, bytes)?;
-    } else {
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
-            .map_err(|_| CuenibError::io("failed to create temporary state file"))?;
-        std::io::Write::write_all(&mut f, bytes)
-            .map_err(|_| CuenibError::io("failed to write temporary state file"))?;
-    }
+    write_and_fsync(&tmp, bytes)?;
 
     let res = if exists {
         let src_w = to_wide_null(&tmp);
         let dst_w = to_wide_null(target);
-        let flags = if flush {
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
-        } else {
-            MOVEFILE_REPLACE_EXISTING
+        let ok = unsafe {
+            MoveFileExW(
+                src_w.as_ptr(),
+                dst_w.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
         };
-        let ok = unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), flags) };
         if ok == 0 {
             let code = unsafe { GetLastError() };
             Err(CuenibError::io(format!(
@@ -845,6 +827,50 @@ fn write_safe_replace_inner(dir: &Path, target: &Path, bytes: &[u8], flush: bool
     } else {
         move_exclusive(&tmp, target)
     };
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res
+}
+
+/// Atomic temp-file + `fs::rename` replacement for ephemeral runtime state.
+/// Keeps all reparse/hardlink/containment checks without `sync_all()` or
+/// `MOVEFILE_WRITE_THROUGH`.
+pub(crate) fn write_safe_replace_ephemeral(dir: &Path, target: &Path, bytes: &[u8]) -> Result<()> {
+    if crate::catalog::is_reparse_point(dir) || crate::catalog::is_reparse_point(target) {
+        return Err(CuenibError::scope_denied(
+            "reparse points are not permitted",
+        ));
+    }
+    match fs::symlink_metadata(target) {
+        Ok(_) => {
+            verify_existing_file_safe(dir, target)?;
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(CuenibError::io(format!(
+                "failed to inspect state target: {err}"
+            )));
+        }
+    }
+    let nonce = random_hex(4)?;
+    let stem = target
+        .file_stem()
+        .and_then(|n| n.to_str())
+        .unwrap_or("state");
+    let stem_prefix: String = stem.chars().take(12).collect();
+    let tmp = dir.join(format!(".{stem_prefix}.tmp.{nonce}"));
+    let write_res = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, bytes));
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp);
+        return Err(CuenibError::io("failed to write temporary state file"));
+    }
+    let res = fs::rename(&tmp, target)
+        .map_err(|err| CuenibError::io(format!("safe replace failed: {err}")));
     if res.is_err() {
         let _ = fs::remove_file(&tmp);
     }
@@ -935,12 +961,13 @@ pub(crate) fn ensure_dir_chain_safe(
     }
     let mut cur = base.to_path_buf();
     for seg in segments {
+        use std::os::windows::fs::MetadataExt;
         cur.push(seg);
-        if crate::catalog::is_reparse_point(&cur) {
-            return Err(link_err(format!("directory '{seg}' is a reparse point")));
-        }
         match fs::symlink_metadata(&cur) {
             Ok(meta) => {
+                if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                    return Err(link_err(format!("directory '{seg}' is a reparse point")));
+                }
                 if !meta.is_dir() {
                     return Err(link_err(format!("path '{seg}' is not a directory")));
                 }
@@ -980,7 +1007,7 @@ pub(crate) fn read_safe_file(dir: &Path, path: &Path) -> Result<Vec<u8>> {
         let handle = CreateFileW(
             wide.as_ptr(),
             GENERIC_READ,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             std::ptr::null(),
             OPEN_EXISTING,
             FILE_ATTRIBUTE_NORMAL,

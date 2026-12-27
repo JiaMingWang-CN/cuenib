@@ -522,48 +522,64 @@ pub enum PendingTaskCandidate {
     Wrapup,
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
+fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskReminderState {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checklist_fingerprint: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub checklist_total: u32,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub checklist_max_done: u32,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub checklist_last_done: u32,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub checklist_all_completed: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_candidate: Option<PendingTaskCandidate>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub stage_or_fallback_reminded: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub wrapup_reminded: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
     pub auto_reminder_count: u8,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_auto_call_index: Option<u64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_progress_inv: Option<u64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub progress_anchor_pending: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub mutation_cooldown_pending: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mutation_cooldown_until_inv: Option<u64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub turn_suppressed: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_step_idx: Option<u64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub seen_tool_call_ids: Vec<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_user_input_hash: Option<String>,
 }
 
 impl TaskReminderState {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
     pub fn reset_turn(&mut self) {
         let last_user_input_hash = self.last_user_input_hash.take();
         *self = Self {
@@ -600,37 +616,37 @@ impl TaskReminderState {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionState {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub last_read: BTreeMap<String, ReadStamp>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivered_digest: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub delivered_entries: BTreeMap<String, String>,
     #[serde(default)]
     pub pending_delivery: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invalidated_project: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_delivery_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_message_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_digest: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pending_entries: BTreeMap<String, String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_project: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivered_message_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub turns_since_reminder: u32,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_reminded_steps: Option<u64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub long_loop_reminded: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "TaskReminderState::is_default")]
     pub task: TaskReminderState,
 }
 
@@ -699,9 +715,9 @@ pub fn load_session_state(root: &Path, session_id: &str) -> SessionState {
     {
         return SessionState::default();
     }
-    crate::windows::read_safe_file(&dir, &path)
+    crate::windows::read_instance(&path)
         .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
+        .and_then(|(b, _)| serde_json::from_slice(&b).ok())
         .unwrap_or_default()
 }
 
