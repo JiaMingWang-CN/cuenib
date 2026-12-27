@@ -7,11 +7,11 @@
 
 [English](README.en.md)
 
-Cuenib 是面向 Windows x64 的本地长期记忆插件，支持 Antigravity（AGY）Desktop / CLI 和 DeepSeek Harness（DSH）。v0.3.2 的 DSH 插件支持 `0.4.0-alpha.1` 和 `0.4.0-alpha.2`。升级到 alpha.2 后，请将旧插件更新至 v0.3.2 并重启 DSH，无需设置版本豁免。
+Cuenib 是面向 Windows x64 的本地长期记忆插件，支持 Antigravity（AGY）Desktop / CLI 和 DeepSeek Harness（DSH）。v0.3.3 的 DSH 插件支持 `0.4.0-alpha.1`、`0.4.0-alpha.2`、`0.4.0-alpha.3` 和 `0.4.0-rc.1`，无需设置版本豁免。
 
-[alpha.2 兼容性验证](docs/validation/2026-12-26-dsh-alpha2.md)使用真实 Headless 宿主和本地模拟模型。Desktop 四种模式的真实模型结果来自 [alpha.1 历史实测](docs/validation/2026-12-25-dsh-windows.md)，尚未在 alpha.2 重测。Desktop 与 CLI 双向互通仍未验证。另见 [AGY 实机验收](docs/acceptance.md)。
+[0.4.0-rc.1 兼容性验证](docs/validation/2026-12-27-dsh-rc1.md)与 [alpha.2 兼容性验证](docs/validation/2026-12-26-dsh-alpha2.md)均使用真实 Headless 宿主和本地模拟模型（未重跑 `alpha.1`/`alpha.2` 或单独实测 `alpha.3`）。Desktop 四种模式的真实模型结果来自 [alpha.1 历史实测](docs/validation/2026-12-25-dsh-windows.md)，尚未在 `alpha.2` / `rc.1` 重测。Desktop 与 CLI 双向互通仍未验证。另见 [AGY 实机验收](docs/acceptance.md)。
 
-> **升级与手工过渡提示（无自动迁移）**：当前未发布版本将 AGY 与 DSH 的知识根目录统一为 `~/.cuenib/`（v2 格式），运行态按宿主隔离在 `~/.cuenib/runtime/agy/` 与 `~/.cuenib/runtime/dsh/`。运行时**不会**探测、迁移、回退或清理旧 `~/.gemini/cuenib/` 或 `~/.dsh/cuenib/`。升级前请按下方“手工升级与合并”操作。
+> **升级与手工过渡提示（无自动迁移）**：v0.3.3 起将 AGY 与 DSH 的知识根目录统一为 `~/.cuenib/`（v2 格式），运行态按宿主隔离在 `~/.cuenib/runtime/agy/` 与 `~/.cuenib/runtime/dsh/`。运行时**不会**探测、迁移、回退或清理旧 `~/.gemini/cuenib/` 或 `~/.dsh/cuenib/`。升级前请按下方“手工升级与合并”操作。
 
 > **从 v0.1.0 升级前请备份整个 AGY 记忆库。** v0.2.0 起使用 v2 格式。遇到 v1 库会返回 `ROOT_CONFLICT`，保留原件，不自动迁移。
 
@@ -56,7 +56,7 @@ node --test tests/dsh/*.test.mjs
 
 两个验包脚本分别产出互不包含对方资源的 `dist/cuenib-windows-x64.zip` 与 `dist/cuenib-dsh-windows-x64.zip` 及各自 SHA-256 校验文件，并在含中文与空格的临时目录下执行烟测（若安装有 `agy` 则同时执行 `agy plugin validate --strict`）。卸载、停用或更新插件目录时，共享知识库 `~/.cuenib/`（及历史旧库）均保留不变。
 
-## 手工升级与合并（从分库 v0.3.x 过渡到 `~/.cuenib/`）
+## 手工升级与合并（从分库 v0.3.0–v0.3.2 过渡到 `~/.cuenib/`）
 
 1. **前提与备份**：关闭全部新旧宿主及相关进程，完整备份源库（`~/.gemini/cuenib/`、`~/.dsh/cuenib/`）和已有目标库（如有）。确认源库为合法 v2、无异常链接或重解析点；发现 `.tx-*`、未完成暂存目录或归属不明文件时立即停止该库迁移并先在隔离副本核清。全程**排除** `runtime/`、`.lock` 和 `.tmp` 残留文件。
 2. **单库复制（仅限空目标）**：

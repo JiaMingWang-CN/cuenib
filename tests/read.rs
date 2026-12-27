@@ -676,3 +676,165 @@ fn readonly_never_bypasses_busy_lock() {
     assert_eq!(list_denied["code"], "IO_ERROR", "{list_denied}");
     drop(acl_lock);
 }
+
+#[test]
+fn scan_io_error_degrades_delivery_without_false_deletion() {
+    let mut fx = Fixture::new("scan-io-err");
+    let ws = fx.workspace_dir.clone();
+    let created = fx.call_bound(
+        "s-scan-init",
+        std::slice::from_ref(&ws),
+        "memory_write",
+        json!({
+            "scope": "global",
+            "id": "keep-me",
+            "expectAbsent": true,
+            "note": {
+                "name": "keep-me",
+                "description": "must survive scan errors",
+                "body": "preserved body"
+            }
+        }),
+    );
+    assert_eq!(created["status"], "created", "{created}");
+
+    // First PreInvocation confirms catalog containing `keep-me`.
+    let initial = fx.hook(json!({
+        "hookEventName": "PreInvocation",
+        "conversationId": "s-scan-err",
+        "workspacePaths": [ws.to_string_lossy()],
+        "invocationNum": 0
+    }));
+    let init_msg = initial["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap();
+    assert!(init_msg.contains("keep-me"), "{init_msg}");
+
+    let whoami = Command::new("whoami").output().expect("whoami");
+    let user = String::from_utf8_lossy(&whoami.stdout).trim().to_string();
+    let global_dir = fx.root_dir().join("global");
+    let note_path = global_dir.join("keep-me.md");
+
+    // 1. Unreadable memory file: auto-delivery degrades to IO_ERROR; explicit list reports IO_ERROR.
+    let acl_file = AclGuard {
+        target: note_path.clone(),
+        rule_user: user.clone(),
+    };
+    let deny_file = Command::new("icacls")
+        .args([
+            note_path.to_str().unwrap(),
+            "/deny",
+            &format!("{user}:(R,RA)"),
+        ])
+        .output()
+        .expect("icacls deny file");
+    assert!(deny_file.status.success(), "{deny_file:?}");
+
+    let hook_file_err = fx.hook(json!({
+        "hookEventName": "PreInvocation",
+        "conversationId": "s-scan-err",
+        "workspacePaths": [ws.to_string_lossy()],
+        "invocationNum": 0
+    }));
+    let file_err_msg = hook_file_err["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap();
+    assert!(
+        file_err_msg.starts_with("Cuenib 记忆目录暂不可用（IO_ERROR）"),
+        "expected IO_ERROR degradation for unreadable file: {file_err_msg}"
+    );
+
+    let list_file_err = fx.call_bound(
+        "s-scan-list",
+        std::slice::from_ref(&ws),
+        "memory_list",
+        json!({}),
+    );
+    assert!(
+        list_file_err["diagnostics"]
+            .as_array()
+            .is_some_and(|d| d.iter().any(|x| x["code"] == "IO_ERROR")),
+        "expected IO_ERROR diagnostic for unreadable file: {list_file_err}"
+    );
+    drop(acl_file);
+
+    // After permissions return, baseline is still intact and keep-me is listed cleanly.
+    let list_after_file = fx.call_bound(
+        "s-scan-list",
+        std::slice::from_ref(&ws),
+        "memory_list",
+        json!({}),
+    );
+    assert!(
+        list_after_file["items"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|x| x["id"] == "keep-me")),
+        "expected keep-me restored in list: {list_after_file}"
+    );
+    let hook_after_file = fx.hook(json!({
+        "hookEventName": "PreInvocation",
+        "conversationId": "s-scan-err",
+        "workspacePaths": [ws.to_string_lossy()],
+        "invocationNum": 0
+    }));
+    assert_eq!(
+        hook_after_file,
+        json!({}),
+        "expected confirmed baseline preserved after transient file IO_ERROR: {hook_after_file}"
+    );
+
+    // 2. Unreadable scope directory: auto-delivery degrades to IO_ERROR; explicit list reports IO_ERROR.
+    let acl_dir = AclGuard {
+        target: global_dir.clone(),
+        rule_user: user.clone(),
+    };
+    let deny_dir = Command::new("icacls")
+        .args([
+            global_dir.to_str().unwrap(),
+            "/deny",
+            &format!("{user}:(RD)"),
+        ])
+        .output()
+        .expect("icacls deny dir");
+    assert!(deny_dir.status.success(), "{deny_dir:?}");
+
+    let hook_dir_err = fx.hook(json!({
+        "hookEventName": "PreInvocation",
+        "conversationId": "s-scan-err",
+        "workspacePaths": [ws.to_string_lossy()],
+        "invocationNum": 0
+    }));
+    let dir_err_msg = hook_dir_err["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap();
+    assert!(
+        dir_err_msg.starts_with("Cuenib 记忆目录暂不可用（IO_ERROR）"),
+        "expected IO_ERROR degradation for unreadable dir: {dir_err_msg}"
+    );
+
+    let list_dir_err = fx.call_bound(
+        "s-scan-list",
+        std::slice::from_ref(&ws),
+        "memory_list",
+        json!({}),
+    );
+    assert!(
+        list_dir_err["diagnostics"]
+            .as_array()
+            .is_some_and(|d| d.iter().any(|x| x["code"] == "IO_ERROR")),
+        "expected IO_ERROR diagnostic for unreadable dir: {list_dir_err}"
+    );
+    drop(acl_dir);
+
+    let hook_after_dir = fx.hook(json!({
+        "hookEventName": "PreInvocation",
+        "conversationId": "s-scan-err",
+        "workspacePaths": [ws.to_string_lossy()],
+        "invocationNum": 0
+    }));
+    assert_eq!(
+        hook_after_dir,
+        json!({}),
+        "expected confirmed baseline preserved after transient dir IO_ERROR: {hook_after_dir}"
+    );
+}

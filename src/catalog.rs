@@ -172,9 +172,36 @@ pub fn contains_sensitive_content(text: &str) -> bool {
     false
 }
 
+pub(crate) fn meta_is_reparse_point(meta: &fs::Metadata) -> bool {
+    (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+}
+
+fn probe_symlink_metadata(path: &Path) -> std::io::Result<Option<fs::Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+fn collect_dir_paths<I>(entries: I) -> Result<Vec<PathBuf>>
+where
+    I: IntoIterator<Item = std::io::Result<PathBuf>>,
+{
+    let mut paths = Vec::new();
+    for entry in entries {
+        let path = entry.map_err(|err| {
+            CuenibError::io(format!("failed to enumerate scope directory: {err}"))
+        })?;
+        paths.push(path);
+    }
+    paths.sort();
+    Ok(paths)
+}
+
 pub fn is_reparse_point(path: &Path) -> bool {
     fs::symlink_metadata(path)
-        .map(|m| (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+        .map(|m| meta_is_reparse_point(&m))
         .unwrap_or(false)
 }
 
@@ -184,13 +211,20 @@ pub fn verify_contained_file(dir: &Path, path: &Path) -> Result<()> {
             "reparse points are not permitted inside memory directories",
         ));
     }
-    let canon_dir = strip_verbatim_prefix(
-        &fs::canonicalize(dir)
-            .map_err(|_| CuenibError::scope_denied("memory directory unavailable"))?,
-    );
-    let canon_file = strip_verbatim_prefix(
-        &fs::canonicalize(path).map_err(|_| CuenibError::not_found("memory file not found"))?,
-    );
+    let canon_dir = strip_verbatim_prefix(&fs::canonicalize(dir).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            CuenibError::scope_denied("memory directory unavailable")
+        } else {
+            CuenibError::io(format!("failed to canonicalize memory directory: {err}"))
+        }
+    })?);
+    let canon_file = strip_verbatim_prefix(&fs::canonicalize(path).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            CuenibError::not_found("memory file not found")
+        } else {
+            CuenibError::io(format!("failed to canonicalize memory file: {err}"))
+        }
+    })?);
     let dir_key = canon_dir.to_string_lossy().to_ascii_lowercase();
     let file_key = canon_file.to_string_lossy().to_ascii_lowercase();
     let sep = if dir_key.ends_with('\\') || dir_key.ends_with('/') {
@@ -349,16 +383,37 @@ pub(crate) fn merge_meta_cache(
 
     let mut dirty = false;
     let mut ids_to_check: Vec<String> = candidate_ids.to_vec();
-    if rebuild_all && let Ok(rd) = fs::read_dir(dir) {
-        for entry in rd.flatten() {
-            let p = entry.path();
-            if !p.is_file() {
+    if rebuild_all {
+        let rd = match fs::read_dir(dir) {
+            Ok(rd) => rd,
+            Err(_) => return Ok(()),
+        };
+        let Ok(paths) = collect_dir_paths(rd.map(|res| res.map(|e| e.path()))) else {
+            return Ok(());
+        };
+        for p in paths {
+            let fname = p.file_name().and_then(|n| n.to_str());
+            let entry_meta = match probe_symlink_metadata(&p) {
+                Ok(Some(meta)) => meta,
+                Ok(None) => continue,
+                Err(_) => {
+                    if let Some(name) = fname
+                        && !name.starts_with('.')
+                        && !name.contains(".tx-")
+                        && name.ends_with(".md")
+                    {
+                        return Ok(());
+                    }
+                    continue;
+                }
+            };
+            if meta_is_reparse_point(&entry_meta) || !entry_meta.is_file() {
                 continue;
             }
-            if let Some(fname) = p.file_name().and_then(|n| n.to_str())
-                && !fname.starts_with('.')
-                && !fname.contains(".tx-")
-                && let Some(stem) = fname.strip_suffix(".md")
+            if let Some(name) = fname
+                && !name.starts_with('.')
+                && !name.contains(".tx-")
+                && let Some(stem) = name.strip_suffix(".md")
                 && is_valid_memory_id(stem)
                 && !ids_to_check.iter().any(|x| x == stem)
             {
@@ -463,8 +518,13 @@ fn scan_internal(
 
     for scope in scopes {
         let dir = scope_dir(&root, ctx.project.as_deref(), scope)?;
-        if !dir.exists() {
+        let Some(dir_meta) = probe_symlink_metadata(&dir)
+            .map_err(|err| CuenibError::io(format!("failed to inspect scope directory: {err}")))?
+        else {
             continue;
+        };
+        if !meta_is_reparse_point(&dir_meta) && !dir_meta.is_dir() {
+            return Err(CuenibError::io("scope path is not a directory"));
         }
         let lock_opt = crate::windows::ScopeLock::shared(&dir)?;
         if scope == Scope::Project
@@ -494,11 +554,20 @@ fn scan_internal(
         } else {
             dir.clone()
         };
-        if !target_dir.exists() {
-            drop(lock_opt);
-            continue;
-        }
-        if is_reparse_point(&target_dir) {
+        let target_meta = match probe_symlink_metadata(&target_dir) {
+            Ok(Some(meta)) => meta,
+            Ok(None) => {
+                drop(lock_opt);
+                continue;
+            }
+            Err(err) => {
+                drop(lock_opt);
+                return Err(CuenibError::io(format!(
+                    "failed to inspect target directory: {err}"
+                )));
+            }
+        };
+        if meta_is_reparse_point(&target_meta) {
             drop(lock_opt);
             if for_delivery {
                 return Err(CuenibError::io(
@@ -516,6 +585,10 @@ fn scan_internal(
                 message: "scope directory is a reparse point and was skipped".to_string(),
             });
             continue;
+        }
+        if !target_meta.is_dir() {
+            drop(lock_opt);
+            return Err(CuenibError::io("target memory path is not a directory"));
         }
 
         let meta_state = if trash {
@@ -556,8 +629,13 @@ fn scan_internal(
             }
         };
 
-        let mut paths: Vec<PathBuf> = read_dir.flatten().map(|e| e.path()).collect();
-        paths.sort();
+        let paths = match collect_dir_paths(read_dir.map(|res| res.map(|e| e.path()))) {
+            Ok(p) => p,
+            Err(err) => {
+                drop(lock_opt);
+                return Err(err);
+            }
+        };
 
         for path in paths {
             let file_name = match path.file_name().and_then(|n| n.to_str()) {
@@ -567,7 +645,31 @@ fn scan_internal(
             if file_name.starts_with('.') {
                 continue;
             }
-            if is_reparse_point(&path) {
+            let entry_meta = match probe_symlink_metadata(&path) {
+                Ok(Some(meta)) => meta,
+                Ok(None) => continue,
+                Err(err) => {
+                    if let Some(stem) = file_name.strip_suffix(".md")
+                        && !file_name.contains(".tx-")
+                    {
+                        if for_delivery {
+                            drop(lock_opt);
+                            return Err(CuenibError::io(format!(
+                                "failed to inspect memory file '{file_name}' during catalog scan: {err}"
+                            )));
+                        }
+                        errored_ids.insert(stem.to_string());
+                        diagnostics.push(ScanDiagnostic {
+                            scope,
+                            file: file_name.to_string(),
+                            code: "IO_ERROR",
+                            message: format!("failed to inspect memory file: {err}"),
+                        });
+                    }
+                    continue;
+                }
+            };
+            if meta_is_reparse_point(&entry_meta) {
                 if let Some(stem) = file_name.strip_suffix(".md") {
                     errored_ids.insert(stem.to_string());
                 }
@@ -579,7 +681,7 @@ fn scan_internal(
                 });
                 continue;
             }
-            if !path.is_file() {
+            if !entry_meta.is_file() {
                 continue;
             }
             let Some(stem) = file_name.strip_suffix(".md") else {
@@ -589,13 +691,22 @@ fn scan_internal(
             if file_name.contains(".tx-") {
                 continue;
             }
-            if verify_contained_file(&target_dir, &path).is_err() {
+            if let Err(err) = verify_contained_file(&target_dir, &path) {
+                if for_delivery && err.code == "IO_ERROR" {
+                    drop(lock_opt);
+                    return Err(err);
+                }
                 errored_ids.insert(stem.to_string());
+                let (code, message) = if err.code == "IO_ERROR" {
+                    ("IO_ERROR", err.message)
+                } else {
+                    ("SCOPE_DENIED", "file escaped scope directory".to_string())
+                };
                 diagnostics.push(ScanDiagnostic {
                     scope,
                     file: file_name.to_string(),
-                    code: "SCOPE_DENIED",
-                    message: "file escaped scope directory".to_string(),
+                    code,
+                    message,
                 });
                 continue;
             }
@@ -790,7 +901,10 @@ pub fn read_inner(
     }
     let root = ensure_root_initialized()?;
     let dir = scope_dir(&root, ctx.project.as_deref(), item.scope)?;
-    if !dir.exists() {
+    if probe_symlink_metadata(&dir)
+        .map_err(|err| CuenibError::io(format!("failed to inspect scope directory: {err}")))?
+        .is_none()
+    {
         if item.scope == Scope::Project {
             let session = load_session_state(&root, &ctx.session);
             if session.project.is_some() && session.project != ctx.project {
@@ -822,7 +936,31 @@ pub fn read_inner(
         dir.clone()
     };
     let path = target_dir.join(format!("{}.md", item.id));
-    if !target_dir.exists() || !path.exists() {
+    let target_missing = match probe_symlink_metadata(&target_dir) {
+        Ok(Some(_)) => false,
+        Ok(None) => true,
+        Err(err) => {
+            drop(lock_opt);
+            return Err(CuenibError::io(format!(
+                "failed to inspect memory path: {err}"
+            )));
+        }
+    };
+    let file_missing = if target_missing {
+        true
+    } else {
+        match probe_symlink_metadata(&path) {
+            Ok(Some(_)) => false,
+            Ok(None) => true,
+            Err(err) => {
+                drop(lock_opt);
+                return Err(CuenibError::io(format!(
+                    "failed to inspect memory path: {err}"
+                )));
+            }
+        }
+    };
+    if target_missing || file_missing {
         drop(lock_opt);
         if item.scope == Scope::Project {
             let session = load_session_state(&root, &ctx.session);
@@ -989,6 +1127,41 @@ mod tests {
             final_cache.entries["keep"].body_hash,
             body_hash("正文 keep")
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn collect_dir_paths_rejects_mid_enumeration_io_error() {
+        let entries = vec![
+            Ok(PathBuf::from("b.md")),
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "access denied",
+            )),
+            Ok(PathBuf::from("a.md")),
+        ];
+        let err = collect_dir_paths(entries).expect_err("expected IO_ERROR");
+        assert_eq!(err.code, "IO_ERROR");
+    }
+
+    #[test]
+    fn probe_symlink_metadata_distinguishes_not_found_from_existing_and_errors() {
+        let base = std::env::temp_dir()
+            .join("cuenib-tests")
+            .join(format!("probe-meta-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let missing = base.join("missing.md");
+        assert!(probe_symlink_metadata(&missing).unwrap().is_none());
+
+        let present = base.join("present.md");
+        fs::write(&present, "ok").unwrap();
+        assert!(probe_symlink_metadata(&present).unwrap().is_some());
+
+        let invalid = PathBuf::from(format!("{}\\bad\0name.md", base.display()));
+        assert!(probe_symlink_metadata(&invalid).is_err());
 
         let _ = fs::remove_dir_all(&base);
     }

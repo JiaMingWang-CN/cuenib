@@ -129,6 +129,64 @@ fn validate_existing_root_marker(root: &Path, marker_path: &Path) -> Result<()> 
     Ok(())
 }
 
+fn inspect_root_state(root: &Path, marker_path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(root) {
+        Ok(meta) => {
+            if crate::catalog::meta_is_reparse_point(&meta) {
+                return Err(CuenibError::root_conflict(
+                    "storage root or marker is a reparse point",
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(CuenibError::root_conflict(
+                    "storage root is not a directory",
+                ));
+            }
+        }
+        Err(err) => {
+            return Err(CuenibError::io(format!(
+                "cannot inspect storage root: {err}"
+            )));
+        }
+    }
+
+    match fs::symlink_metadata(marker_path) {
+        Ok(_) => {
+            validate_existing_root_marker(root, marker_path)?;
+            return Ok(true);
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(CuenibError::io(format!(
+                "cannot inspect root marker: {err}"
+            )));
+        }
+    }
+
+    let mut entries = fs::read_dir(root)
+        .map_err(|err| CuenibError::io(format!("cannot inspect storage root: {err}")))?;
+    match entries.next() {
+        None => Ok(false),
+        Some(Ok(_)) => match fs::symlink_metadata(marker_path) {
+            Ok(_) => {
+                validate_existing_root_marker(root, marker_path)?;
+                Ok(true)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                Err(CuenibError::root_conflict(
+                    "storage root is non-empty and missing cuenib.root.json",
+                ))
+            }
+            Err(err) => Err(CuenibError::io(format!(
+                "cannot inspect root marker: {err}"
+            ))),
+        },
+        Some(Err(err)) => Err(CuenibError::io(format!(
+            "failed to read storage root entry: {err}"
+        ))),
+    }
+}
+
 pub fn ensure_root_initialized() -> Result<PathBuf> {
     let home = home_dir()?;
     let root = cuenib_root()?;
@@ -136,44 +194,38 @@ pub fn ensure_root_initialized() -> Result<PathBuf> {
 
     // Do NOT reject `home` itself as a reparse point (Windows users may
     // legitimately redirect USERPROFILE via an NTFS junction).
-    if crate::catalog::is_reparse_point(&root) || crate::catalog::is_reparse_point(&marker_path) {
-        return Err(CuenibError::root_conflict(
-            "storage root or marker is a reparse point",
-        ));
-    }
-
-    if marker_path.exists() {
-        validate_existing_root_marker(&root, &marker_path)?;
-        return Ok(root);
-    }
-
-    if !root.exists()
-        && let Err(err) = fs::create_dir(&root)
-        && err.kind() != std::io::ErrorKind::AlreadyExists
-    {
-        return Err(CuenibError::io(format!(
-            "failed to create storage root: {err}"
-        )));
-    }
-    if crate::catalog::is_reparse_point(&root) {
-        return Err(CuenibError::root_conflict(
-            "storage root is a reparse point",
-        ));
+    match fs::symlink_metadata(&root) {
+        Ok(meta) => {
+            if crate::catalog::meta_is_reparse_point(&meta) {
+                return Err(CuenibError::root_conflict(
+                    "storage root or marker is a reparse point",
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(CuenibError::root_conflict(
+                    "storage root is not a directory",
+                ));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if let Err(create_err) = fs::create_dir(&root)
+                && create_err.kind() != std::io::ErrorKind::AlreadyExists
+            {
+                return Err(CuenibError::io(format!(
+                    "failed to create storage root: {create_err}"
+                )));
+            }
+        }
+        Err(err) => {
+            return Err(CuenibError::io(format!(
+                "cannot inspect storage root: {err}"
+            )));
+        }
     }
 
     // Re-check marker or non-empty contents before staging a temp marker in parent.
-    if marker_path.exists() {
-        validate_existing_root_marker(&root, &marker_path)?;
+    if inspect_root_state(&root, &marker_path)? {
         return Ok(root);
-    }
-    {
-        let mut entries = fs::read_dir(&root)
-            .map_err(|_| CuenibError::root_conflict("cannot inspect storage root"))?;
-        if entries.next().is_some() {
-            return Err(CuenibError::root_conflict(
-                "storage root is non-empty and missing cuenib.root.json",
-            ));
-        }
     }
 
     let marker = RootMarker {
@@ -200,48 +252,25 @@ pub fn ensure_root_initialized() -> Result<PathBuf> {
     }
 
     // Re-check root safety and emptiness right before exclusive publish.
-    if crate::catalog::is_reparse_point(&root) || crate::catalog::is_reparse_point(&marker_path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(CuenibError::root_conflict(
-            "storage root or marker is a reparse point",
-        ));
-    }
-    if marker_path.exists() {
-        let _ = fs::remove_file(&tmp);
-        validate_existing_root_marker(&root, &marker_path)?;
-        return Ok(root);
-    }
-    {
-        let mut entries = fs::read_dir(&root).map_err(|_| {
+    match inspect_root_state(&root, &marker_path) {
+        Ok(true) => {
             let _ = fs::remove_file(&tmp);
-            CuenibError::root_conflict("cannot inspect storage root")
-        })?;
-        if entries.next().is_some() {
+            return Ok(root);
+        }
+        Ok(false) => {}
+        Err(err) => {
             let _ = fs::remove_file(&tmp);
-            if marker_path.exists() {
-                validate_existing_root_marker(&root, &marker_path)?;
-                return Ok(root);
-            }
-            return Err(CuenibError::root_conflict(
-                "storage root is non-empty and missing cuenib.root.json",
-            ));
+            return Err(err);
         }
     }
 
-    if let Err(err) = crate::windows::move_exclusive(&tmp, &marker_path) {
+    if let Err(move_err) = crate::windows::move_exclusive(&tmp, &marker_path) {
         let _ = fs::remove_file(&tmp);
-        if marker_path.exists() {
-            validate_existing_root_marker(&root, &marker_path)?;
-            return Ok(root);
-        }
-        if let Ok(mut entries) = fs::read_dir(&root)
-            && entries.next().is_some()
-        {
-            return Err(CuenibError::root_conflict(
-                "storage root is non-empty and missing cuenib.root.json",
-            ));
-        }
-        return Err(err);
+        return match inspect_root_state(&root, &marker_path) {
+            Ok(true) => Ok(root),
+            Err(err) => Err(err),
+            Ok(false) => Err(move_err),
+        };
     }
 
     let _ = crate::windows::ensure_dir_chain_safe(&root, &["global"], CuenibError::root_conflict)?;

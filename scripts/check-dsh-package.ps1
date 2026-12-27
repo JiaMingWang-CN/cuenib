@@ -141,8 +141,8 @@ try {
   if ($pkg.type -ne "module") {
     throw "package.json type must be 'module'"
   }
-  if ($pkg.engines.dsh -ne "0.4.0-alpha.1 || 0.4.0-alpha.2") {
-    throw "package.json engines.dsh must be '0.4.0-alpha.1 || 0.4.0-alpha.2', got '$($pkg.engines.dsh)'"
+  if ($pkg.engines.dsh -ne "0.4.0-alpha.1 || 0.4.0-alpha.2 || 0.4.0-alpha.3 || 0.4.0-rc.1") {
+    throw "package.json engines.dsh must be '0.4.0-alpha.1 || 0.4.0-alpha.2 || 0.4.0-alpha.3 || 0.4.0-rc.1', got '$($pkg.engines.dsh)'"
   }
 
   # Smoke test loading extracted bundle directly in Node (Chinese + space path)

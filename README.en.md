@@ -7,11 +7,11 @@
 
 [简体中文](README.md)
 
-Cuenib is a local long-term memory plugin for Antigravity (AGY) Desktop / CLI and DeepSeek Harness (DSH) on Windows x64. The v0.3.2 DSH plugin supports `0.4.0-alpha.1` and `0.4.0-alpha.2`. After upgrading to alpha.2, update the plugin to v0.3.2 and restart DSH. No version exemption is needed.
+Cuenib is a local long-term memory plugin for Antigravity (AGY) Desktop / CLI and DeepSeek Harness (DSH) on Windows x64. The v0.3.3 DSH plugin supports `0.4.0-alpha.1`, `0.4.0-alpha.2`, `0.4.0-alpha.3`, and `0.4.0-rc.1` with no version exemption needed.
 
-[Compatibility checks on alpha.2](docs/validation/2026-12-26-dsh-alpha2.md) used the real Headless runtime with a local mock model. [Earlier live tests on alpha.1](docs/validation/2026-12-25-dsh-windows.md) covered four Desktop modes. These have yet to be repeated on alpha.2. Two-way Desktop/CLI use remains unverified. See also [AGY live acceptance](docs/acceptance.md).
+Both [compatibility checks on 0.4.0-rc.1](docs/validation/2026-12-27-dsh-rc1.md) and [compatibility checks on alpha.2](docs/validation/2026-12-26-dsh-alpha2.md) used the real Headless runtime with a local mock model (`alpha.1`/`alpha.2` were not re-run and `alpha.3` was not tested standalone). [Earlier live tests on alpha.1](docs/validation/2026-12-25-dsh-windows.md) covered four Desktop modes. These have yet to be repeated on `alpha.2` or `rc.1`. Two-way Desktop/CLI use remains unverified. See also [AGY live acceptance](docs/acceptance.md).
 
-> **Upgrade notice (no automatic migration)**: The unreleased build unifies the v2 knowledge root for AGY and DSH under `~/.cuenib/` while isolating runtime state under `~/.cuenib/runtime/agy/` and `~/.cuenib/runtime/dsh/`. Runtime code never probes, migrates, falls back to, or cleans up legacy `~/.gemini/cuenib/` or `~/.dsh/cuenib/`. See **Manual upgrade and merge** below.
+> **Upgrade notice (no automatic migration)**: v0.3.3 and later unify the v2 knowledge root for AGY and DSH under `~/.cuenib/` while isolating runtime state under `~/.cuenib/runtime/agy/` and `~/.cuenib/runtime/dsh/`. Runtime code never probes, migrates, falls back to, or cleans up legacy `~/.gemini/cuenib/` or `~/.dsh/cuenib/`. See **Manual upgrade and merge** below.
 
 > **Upgrading from v0.1.0** — v0.2.0 and later use storage format v2. Back up the full AGY store before upgrading. A v1 store triggers `ROOT_CONFLICT` and stays intact with no automatic migration.
 
@@ -56,7 +56,7 @@ node --test tests/dsh/*.test.mjs
 
 The two packaging scripts produce mutually exclusive archives (`dist/cuenib-windows-x64.zip` and `dist/cuenib-dsh-windows-x64.zip`) with SHA-256 checksums, then run smoke tests in temporary paths containing spaces and Chinese characters (plus `agy plugin validate --strict` when `agy` is available). Disabling, upgrading, or uninstalling either plugin leaves `~/.cuenib/` (and any legacy stores) intact.
 
-## Manual upgrade and merge (from separate v0.3.x stores to `~/.cuenib/`)
+## Manual upgrade and merge (from separate v0.3.0–v0.3.2 stores to `~/.cuenib/`)
 
 1. **Prerequisites & backup**: Close all old and new hosts and related processes, then back up source stores (`~/.gemini/cuenib/`, `~/.dsh/cuenib/`) and any existing target store in full. Verify v2 markers and absence of unsafe links; stop if pending `.tx-*` journals, staging dirs, or ambiguous ownership files appear, and resolve them on an isolated copy first. Always **exclude** `runtime/`, `.lock`, and `.tmp` files.
 2. **Single-store copy (empty target only)**:

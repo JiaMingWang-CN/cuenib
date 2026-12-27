@@ -435,3 +435,90 @@ fn agy_pre_tool_use_blocks_direct_writes_to_cuenib_root() {
     }));
     assert_eq!(ok_sh, json!({}));
 }
+
+#[test]
+fn concurrent_first_time_init_never_reports_root_conflict() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    use std::sync::{Arc, Barrier};
+
+    let exe = common::cuenib_exe();
+    for round in 0..8 {
+        let home = common::create_temp_dir(&format!("concurrent-init-{round}"));
+        let ws = home.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let workers = 10;
+        let barrier = Arc::new(Barrier::new(workers));
+        let mut handles = Vec::with_capacity(workers);
+
+        for i in 0..workers {
+            let exe = exe.clone();
+            let home = home.clone();
+            let ws = ws.clone();
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                let payload = json!({
+                    "hookEventName": "PreInvocation",
+                    "conversationId": format!("sess-init-{round}-{i}"),
+                    "workspacePaths": [ws.to_string_lossy()],
+                    "invocationNum": 0
+                })
+                .to_string();
+                barrier.wait();
+                let mut child = Command::new(&exe)
+                    .arg("hook")
+                    .env("USERPROFILE", &home)
+                    .env("HOME", &home)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .expect("spawn cuenib hook");
+                child
+                    .stdin
+                    .as_mut()
+                    .unwrap()
+                    .write_all(payload.as_bytes())
+                    .expect("write hook stdin");
+                drop(child.stdin.take());
+                let out = child.wait_with_output().expect("wait cuenib hook");
+                (i, out)
+            }));
+        }
+
+        for h in handles {
+            let (i, out) = h.join().expect("thread panicked");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                out.status.success(),
+                "round {round} worker {i} failed: status={} stdout={stdout} stderr={stderr}",
+                out.status
+            );
+            assert!(
+                !stdout.contains("ROOT_CONFLICT") && !stdout.contains("暂不可用"),
+                "round {round} worker {i} unexpected error output: {stdout}"
+            );
+            let parsed: serde_json::Value = serde_json::from_str(stdout.trim())
+                .unwrap_or_else(|e| panic!("round {round} worker {i} invalid JSON: {e}: {stdout}"));
+            assert!(parsed.is_object(), "round {round} worker {i}: {parsed}");
+        }
+
+        let marker_bytes =
+            std::fs::read(home.join(".cuenib").join("cuenib.root.json")).expect("root marker");
+        let marker: serde_json::Value = serde_json::from_slice(&marker_bytes).unwrap();
+        assert_eq!(marker["format"], "cuenib");
+        assert_eq!(marker["version"], 2);
+
+        for entry in std::fs::read_dir(&home).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().to_string();
+            assert!(
+                !name.starts_with(".cuenib.root.tmp-"),
+                "round {round} stray temp marker remained: {name}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+}

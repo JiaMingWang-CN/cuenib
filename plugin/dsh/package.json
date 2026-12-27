@@ -1,12 +1,12 @@
 {
   "name": "@local/cuenib",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "private": true,
   "type": "module",
   "description": "Local long-term memory Host bundle for DeepSeek Harness on Windows.",
   "license": "MITNC-1.0",
   "engines": {
-    "dsh": "0.4.0-alpha.1 || 0.4.0-alpha.2"
+    "dsh": "0.4.0-alpha.1 || 0.4.0-alpha.2 || 0.4.0-alpha.3 || 0.4.0-rc.1"
   },
   "exports": {
     ".": "./index.mjs",

@@ -1,7 +1,12 @@
 # Cuenib 变更记录
 
-## [Unreleased]
+## v0.3.3 (2026-12-27)
 
+- **适配 DSH `0.4.0-alpha.3` / `0.4.0-rc.1`**：
+  - 将 `plugin/dsh/package.json` 的 `engines.dsh` 扩展为 `0.4.0-alpha.1 || 0.4.0-alpha.2 || 0.4.0-alpha.3 || 0.4.0-rc.1`（无需版本豁免），同步 `scripts/check-dsh-package.ps1`、`tests/dsh/package.test.mjs`、`AGENTS.md` 与双语 `README`，并补充 [DSH 0.4.0-rc.1 隔离回放验证](docs/validation/2026-12-27-dsh-rc1.md)。
+- **修复并发首次初始化与目录扫描错误处理**：
+  - `src/host.rs::ensure_root_initialized` 抽出 `inspect_root_state` 复用标记二次核对，消除检查 `cuenib.root.json` 与枚举根目录之间的竞争窗口，防止并发首次初始化误报 `ROOT_CONFLICT`，并补充 10 进程并发回归测试（`tests/host.rs`）。
+  - `src/catalog.rs` 移除 `exists()`、`read_dir.flatten()`、`is_reparse_point()` 和 `is_file()` 对非 `NotFound` I/O 错误的静默吞没，统一显式返回 `IO_ERROR`（`merge_meta_cache` 全量重建遇枚举/属性错误时放弃覆写），防止不完整扫描推进投递状态或误报删除；补充单测与 `tests/read.rs` ACL 集成回归测试。
 - **跨宿主共享 v2 知识库与宿主运行态隔离**：
   - AGY Desktop/CLI 与 DSH 统一读写 `~/.cuenib/`（固定取自 `USERPROFILE`，回退 `HOME`，忽略 `DSH_HOME`），`cuenib.root.json` 保持 v2 并宽容未知扩展字段；运行态与一次性凭据隔离在 `~/.cuenib/runtime/agy/` 与 `~/.cuenib/runtime/dsh/`。不探测、迁移、回退或清理旧 `~/.gemini/cuenib/` 与 `~/.dsh/cuenib/`。
   - 双端 `PreToolUse` / `tools/pre-execute` 直写硬拦截统一切换至 `~/.cuenib/`（含知识层与两端 `runtime/`），修复未存在相对路径（如 `../.cuenib/...`）的词法归一化，放行相邻同前缀目录、已弃用旧目录、只读和 Shell 工具。
