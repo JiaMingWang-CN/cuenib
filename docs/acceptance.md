@@ -1,5 +1,7 @@
 # Cuenib 验收记录（v0.1.0 正式发布版）
 
+> **历史归档提示**：本记录为 `v0.1.0`（2026-12-24，v1 存储格式与 `~/.gemini/cuenib/` 单宿主时代）的历史实测归档。现行跨宿主共享存储（`~/.cuenib/`、运行态隔离与并发锁）请参见[共享记忆库验证记录（2026-12-27）](validation/2026-12-27-shared-memory-windows.md)。
+
 日期：2026-12-24。基线：[设计规格 v1.3](specs/2026-12-24-cuenib-design.md) · [实施计划](plans/2026-12-24-cuenib.md) · [Task 0 实验](validation/2026-12-24-windows.md) · [DSH 0.4.0-alpha.1 验证记录（2026-12-25）](validation/2026-12-25-dsh-windows.md)。
 
 > **状态更新（2026-12-24）**：已在当前 Windows 本机安装至 `%USERPROFILE%\.gemini\config\plugins\cuenib\` 并完成真实 **AGY CLI 1.6.4** 与 **AGY Desktop 44.9.1** 实机验收（含实机发现并修复的 `cuenib_cuenib` 宿主命名空间兼容缺陷）；已准备 `v0.1.0` 正式发布。所有测试均在隔离临时仓库或专用测试条目下运行，测试完毕后已清理临时数据，未触碰个人记忆库。

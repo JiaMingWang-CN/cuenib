@@ -1628,3 +1628,211 @@ fn concurrent_catalog_keeps_current_baseline() {
         json!(true)
     );
 }
+
+#[test]
+fn manual_copy_requires_valid_marker() {
+    let base = common::create_temp_dir("manual-copy-drill");
+    let ws = base.join("ws-drill");
+    fs::create_dir_all(&ws).unwrap();
+    let canon_ws = cuenib::scope::resolve_project(std::slice::from_ref(&ws), None)
+        .unwrap()
+        .unwrap();
+
+    // Build a synthetic legacy v2 source library (knowledge + marker + runtime/lock/temp noise).
+    let src_home = base.join("src-home");
+    let src_lib = src_home.join(".cuenib");
+    init_dsh_root(&src_lib);
+    let _ = issue_and_invoke(
+        &src_home,
+        json!({ "session": "s-src", "cwd": ws.to_string_lossy(), "epoch": "h" }),
+        "c-src-1",
+        "memory_write",
+        json!({
+            "scope": "global",
+            "id": "src-global",
+            "expectAbsent": true,
+            "note": { "name": "src-global", "description": "src g", "body": "src g body" }
+        }),
+    );
+    let _ = issue_and_invoke(
+        &src_home,
+        json!({ "session": "s-src", "cwd": ws.to_string_lossy(), "epoch": "h" }),
+        "c-src-2",
+        "memory_write",
+        json!({
+            "scope": "project",
+            "id": "src-proj",
+            "expectAbsent": true,
+            "note": { "name": "src-proj", "description": "src p", "body": "src p body" }
+        }),
+    );
+    let src_snap = snapshot_tree(&src_lib);
+
+    fn copy_knowledge(src: &Path, dst: &Path, include_marker: bool) {
+        fs::create_dir_all(dst).unwrap();
+        if include_marker {
+            fs::copy(src.join("cuenib.root.json"), dst.join("cuenib.root.json")).unwrap();
+        }
+        fn copy_dir(from: &Path, to: &Path) {
+            if !from.exists() {
+                return;
+            }
+            fs::create_dir_all(to).unwrap();
+            for entry in fs::read_dir(from).unwrap().flatten() {
+                let p = entry.path();
+                let name = p.file_name().unwrap().to_string_lossy().to_string();
+                if name == ".lock" || name.contains(".tmp") {
+                    continue;
+                }
+                let target = to.join(&name);
+                if p.is_dir() {
+                    copy_dir(&p, &target);
+                } else {
+                    fs::copy(&p, &target).unwrap();
+                }
+            }
+        }
+        copy_dir(&src.join("global"), &dst.join("global"));
+        copy_dir(&src.join("projects"), &dst.join("projects"));
+    }
+
+    // Path A: full single-library copy (marker + global + projects, excluding runtime/.lock/temp).
+    let dst_a = base.join("dst-a");
+    let dst_a_root = dst_a.join(".cuenib");
+    copy_knowledge(&src_lib, &dst_a_root, true);
+    let ra = issue_and_invoke(
+        &dst_a,
+        json!({ "session": "s-a", "cwd": ws.to_string_lossy(), "epoch": "h" }),
+        "c-a",
+        "memory_read",
+        json!({ "scope": "project", "id": "src-proj" }),
+    );
+    assert_eq!(ra["value"]["body"], "src p body", "{ra}");
+    let ra_upd = issue_and_invoke(
+        &dst_a,
+        json!({ "session": "s-a", "cwd": ws.to_string_lossy(), "epoch": "h" }),
+        "c-a-upd",
+        "memory_write",
+        json!({
+            "scope": "project",
+            "id": "src-proj",
+            "base": ra["value"]["revision"],
+            "note": { "name": "src-proj", "description": "src p v2", "body": "updated in A" }
+        }),
+    );
+    assert_eq!(ra_upd["value"]["status"], "updated", "{ra_upd}");
+    assert_eq!(
+        snapshot_tree(&src_lib),
+        src_snap,
+        "source must remain untouched"
+    );
+
+    // Path B: initialize empty target first, exit, then copy knowledge dirs preserving target marker.
+    let dst_b = base.join("dst-b");
+    let dst_b_root = dst_b.join(".cuenib");
+    fs::create_dir_all(&dst_b).unwrap();
+    let init_b = dsh_call(
+        &dst_b,
+        None,
+        &json!({ "v": 1, "op": "plan", "scope": { "session": "init-b", "cwd": null, "epoch": "h" }, "messageId": "m-b", "force": false }),
+    );
+    assert_eq!(init_b["ok"], json!(true), "{init_b}");
+    copy_knowledge(&src_lib, &dst_b_root, false);
+    let rb = issue_and_invoke(
+        &dst_b,
+        json!({ "session": "s-b", "cwd": ws.to_string_lossy(), "epoch": "h" }),
+        "c-b",
+        "memory_read",
+        json!({ "scope": "global", "id": "src-global" }),
+    );
+    assert_eq!(rb["value"]["body"], "src g body", "{rb}");
+    assert_eq!(
+        snapshot_tree(&src_lib),
+        src_snap,
+        "source must remain untouched"
+    );
+
+    // Negative: copying only global/projects WITHOUT cuenib.root.json -> ROOT_CONFLICT untouched.
+    let dst_neg = base.join("dst-neg");
+    let dst_neg_root = dst_neg.join(".cuenib");
+    copy_knowledge(&src_lib, &dst_neg_root, false);
+    let neg_snap = snapshot_tree(&dst_neg_root);
+    let neg_resp = dsh_call(
+        &dst_neg,
+        None,
+        &json!({ "v": 1, "op": "plan", "scope": { "session": "s-neg", "cwd": null, "epoch": "h" }, "messageId": "m-neg", "force": false }),
+    );
+    assert_eq!(neg_resp["error"]["code"], "ROOT_CONFLICT", "{neg_resp}");
+    assert_eq!(snapshot_tree(&dst_neg_root), neg_snap);
+
+    // Dual-library manual merge drill on isolated copies (per Spec 5.5):
+    // Verify workspace marker matches canonical path, merge distinct items & preserve .meta.json baseline.
+    let src_b_home = base.join("src-b-home");
+    let src_b_lib = src_b_home.join(".cuenib");
+    init_dsh_root(&src_b_lib);
+    let _ = issue_and_invoke(
+        &src_b_home,
+        json!({ "session": "s-sb", "cwd": ws.to_string_lossy(), "epoch": "h" }),
+        "c-sb",
+        "memory_write",
+        json!({
+            "scope": "global",
+            "id": "second-global",
+            "expectAbsent": true,
+            "note": { "name": "second-global", "description": "from B", "body": "body B" }
+        }),
+    );
+    let merged = base.join("merged-home");
+    let merged_root = merged.join(".cuenib");
+    copy_knowledge(&src_lib, &merged_root, true);
+    // Manual copy of distinct entry + its .meta.json baseline entry
+    fs::copy(
+        src_b_lib.join("global").join("second-global.md"),
+        merged_root.join("global").join("second-global.md"),
+    )
+    .unwrap();
+    let mut meta_a: Value =
+        serde_json::from_slice(&fs::read(merged_root.join("global").join(".meta.json")).unwrap())
+            .unwrap();
+    let meta_b: Value =
+        serde_json::from_slice(&fs::read(src_b_lib.join("global").join(".meta.json")).unwrap())
+            .unwrap();
+    meta_a["entries"]["second-global"] = meta_b["entries"]["second-global"].clone();
+    fs::write(
+        merged_root.join("global").join(".meta.json"),
+        serde_json::to_vec_pretty(&meta_a).unwrap(),
+    )
+    .unwrap();
+    // Verify project marker identity matches canonical path before enabling.
+    let proj_dir = cuenib::catalog::scope_dir(
+        &merged_root,
+        Some(&canon_ws),
+        cuenib::contracts::Scope::Project,
+    )
+    .unwrap();
+    let ws_marker: Value =
+        serde_json::from_slice(&fs::read(proj_dir.join(".workspace.json")).unwrap()).unwrap();
+    assert_eq!(ws_marker["path"], json!(canon_ws));
+
+    let merged_list = issue_and_invoke(
+        &merged,
+        json!({ "session": "s-m", "cwd": ws.to_string_lossy(), "epoch": "h" }),
+        "c-ml",
+        "memory_list",
+        json!({}),
+    );
+    let m_ids: Vec<&str> = merged_list["value"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["id"].as_str().unwrap())
+        .collect();
+    assert!(
+        m_ids.contains(&"src-global")
+            && m_ids.contains(&"second-global")
+            && m_ids.contains(&"src-proj"),
+        "{m_ids:?}"
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}

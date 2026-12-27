@@ -1,5 +1,7 @@
 # Cuenib 接入 DeepSeek Harness 设计规格
 
+> **部分已被取代**：本文中关于独立 `~/.dsh/cuenib/`、AGY 与 DSH 互不可见及禁止跨宿主根重叠的约定已被[跨宿主共享记忆库设计规格（2026-12-26）](2026-12-26-cuenib-shared-memory-design.md)取代，正文保留作历史参考。
+
 - **状态**：已批准（2026-12-25）
 - **日期**：2026-12-25
 - **范围**：Windows x64，DeepSeek Harness（DSH）0.4.0-alpha.1 本地 Agent、Cuenib 插件、独立 v2 库和验包。

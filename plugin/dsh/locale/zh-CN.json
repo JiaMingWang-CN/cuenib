@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Cuenib 本地记忆",
-    "description": "为 DeepSeek Harness 提供按全局与项目路径隔离的本地 Markdown 长期记忆、有界目录投递、版本冲突保护与可恢复回收站，独立存储于 ~/.dsh/cuenib/。"
+    "description": "为 DeepSeek Harness 提供按全局与项目路径隔离的本地 Markdown 长期记忆、有界目录投递、版本冲突保护与可恢复回收站，知识存储于跨宿主共享目录 ~/.cuenib/（运行态按宿主隔离）。"
   }
 }

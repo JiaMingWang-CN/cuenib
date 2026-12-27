@@ -1,5 +1,17 @@
 # Cuenib 变更记录
 
+## [Unreleased]
+
+- **跨宿主共享 v2 知识库与宿主运行态隔离**：
+  - AGY Desktop/CLI 与 DSH 统一读写 `~/.cuenib/`（固定取自 `USERPROFILE`，回退 `HOME`，忽略 `DSH_HOME`），`cuenib.root.json` 保持 v2 并宽容未知扩展字段；运行态与一次性凭据隔离在 `~/.cuenib/runtime/agy/` 与 `~/.cuenib/runtime/dsh/`。不探测、迁移、回退或清理旧 `~/.gemini/cuenib/` 与 `~/.dsh/cuenib/`。
+  - 双端 `PreToolUse` / `tools/pre-execute` 直写硬拦截统一切换至 `~/.cuenib/`（含知识层与两端 `runtime/`），修复未存在相对路径（如 `../.cuenib/...`）的词法归一化，放行相邻同前缀目录、已弃用旧目录、只读和 Shell 工具。
+  - 强化重解析点与硬链接防护：允许用户主目录本身为合法 NTFS 联接，拒绝根标记、内部目录、锁、凭据、会话、缓存与 `.tx-*` 事务文件的链接/硬链接。
+- **有界锁超时、分阶段投递降级与缓存一致性**：
+  - 引入单调时钟请求级 8 秒锁预算与单锁 3 秒上限（`LOCKFILE_FAIL_IMMEDIATELY` + 有上限退避重试），修复无超时阻塞风险。
+  - AGY `PendingDelivery` 增加 `delivery_id` 批次匹配，输出前 `IO_ERROR` 在 AGY 与 DSH 均注入纯文本降级提示且不覆盖已确认基线（DSH 错误提示标记 `form: 'notice'` 避免误判目录可见）；输出后确认失败保留待发状态以便下轮重投。
+  - `ScopeLock` 支持共享读锁与非阻塞排他缓存锁；目录扫描采用两阶段锁内读取 + 锁外按条目合并 `.meta.json`（稳态零写缓存、只改正文不覆写基线），并在显式结果返回 `UNLOCKED_READ` / `META_UNAVAILABLE` / `META_NOT_SYNCED` 诊断或告警而不回滚已提交正文。
+- **文档与规则同步**：双端规则新增共享库宿主标签提示；同步 `AGENTS.md`、`CONTRIBUTING.md`、`SECURITY.md`、双语 `README`（含手工升级与双库合并步骤）、DSH locale 及历史文档归档/取代导航。
+
 ## v0.3.2 (2026-12-26)
 
 - 修复 DSH `0.4.0-alpha.2` 拒绝安装或启动时跳过 Cuenib 的问题。插件明确支持 `0.4.0-alpha.1` 和 `0.4.0-alpha.2`，无需版本豁免。

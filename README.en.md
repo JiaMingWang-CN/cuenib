@@ -11,7 +11,9 @@ Cuenib is a local long-term memory plugin for Antigravity (AGY) Desktop / CLI an
 
 [Compatibility checks on alpha.2](docs/validation/2026-12-26-dsh-alpha2.md) used the real Headless runtime with a local mock model. [Earlier live tests on alpha.1](docs/validation/2026-12-25-dsh-windows.md) covered four Desktop modes. These have yet to be repeated on alpha.2. Two-way Desktop/CLI use remains unverified. See also [AGY live acceptance](docs/acceptance.md).
 
-> **Upgrading from v0.1.0** — v0.2.0 uses storage format v2. Back up the full AGY store before upgrading. A v1 store triggers `ROOT_CONFLICT` and stays intact. There is no automatic migration. Keep using v0.1.0 to access v1 data, or close AGY and move the old store aside to start a fresh v2 store.
+> **Upgrade notice (no automatic migration)**: The unreleased build unifies the v2 knowledge root for AGY and DSH under `~/.cuenib/` while isolating runtime state under `~/.cuenib/runtime/agy/` and `~/.cuenib/runtime/dsh/`. Runtime code never probes, migrates, falls back to, or cleans up legacy `~/.gemini/cuenib/` or `~/.dsh/cuenib/`. See **Manual upgrade and merge** below.
+
+> **Upgrading from v0.1.0** — v0.2.0 and later use storage format v2. Back up the full AGY store before upgrading. A v1 store triggers `ROOT_CONFLICT` and stays intact with no automatic migration.
 
 The goal is to carry personal preferences, project conventions and verified lessons into new sessions so users can avoid repeating corrections. Each memory has a name, a summary and a Markdown body. The agent sees a bounded directory first (16 KiB paginated) and reads full bodies on demand.
 
@@ -22,15 +24,16 @@ The goal is to carry personal preferences, project conventions and verified less
 - AGY runs `cuenib hook` for `PreInvocation`, `PreToolUse`, and `PostToolUse` matched strictly to `^update_steps$` (read-only checklist observation returning `{}`), and `cuenib mcp` for the MCP server. Both share the bundled `cuenib.exe` (no Node or Rust runtime required; target Windows systems need standard `VCRUNTIME140.dll`).
 - Exposed MCP tools: `memory_list`, `memory_read`, `memory_write`, `memory_forget`, and `memory_restore`.
 - In both AGY and DSH, choose one condition for `memory_write`. To create a note, set `expectAbsent=true` and `id=note.name` and omit `base`. To update a note, call `memory_read` in the current session, pass the returned `revision` as `base`, and omit `expectAbsent`.
-- AGY Desktop and CLI share `~/.gemini/cuenib/`:
-  - `global/`: personal preferences
-  - `projects/<project-id>/`: project memories isolated by canonical workspace path, including separate subdirectories and worktrees
-  - Each scope has its own `.trash/` directory.
-  - Cuenib never migrates or cleans up legacy memory stores; unknown non-empty roots or unsupported format versions return `ROOT_CONFLICT` without overwriting anything.
-- **DeepSeek Harness (DSH) isolated store**:
-  - Delivered as a separate native Cordis Host bundle (`@local/cuenib`, built from `plugin/dsh/`) invoking the bundled `cuenib.exe dsh` over a short-lived private stdin/stdout pipe.
-  - Stored strictly under the current user's `~/.dsh/cuenib/` (ignoring `DSH_HOME`), completely isolated from AGY's `~/.gemini/cuenib/` across root markers, sessions, single-use tickets, locks, caches, and trash with no fallback or cross-store sharing.
-  - Project scopes follow canonical full Windows workspace paths (v2 rules); subdirectories, linked worktrees, and moved paths do not inherit the original project's memories.
+- AGY Desktop, AGY CLI, and DeepSeek Harness (DSH) share the neutral v2 knowledge root `~/.cuenib/` (resolved from `USERPROFILE`, falling back to `HOME`, ignoring `DSH_HOME`):
+  - `cuenib.root.json`: v2 root marker (unknown extension fields are ignored for forward compatibility)
+  - `global/`: shared personal preferences across hosts
+  - `projects/<project-id>/`: project memories isolated by canonical full workspace path (subdirectories and separate worktrees stay independent)
+  - Each scope keeps its own `.trash/`, shared `.meta.json` baseline, and `.lock` read/write lock.
+  - `runtime/agy/{bindings,sessions}/` and `runtime/dsh/{dsh-tickets,sessions}/`: isolated per-host runtime state and one-time credentials. Even identical `session_id` values never share read proofs, delivery state, reminders, or credentials across hosts.
+  - **Concurrency & degradation**: Cooperating processes take Win32 shared read / exclusive write locks (max 3 s per lock, 8 s shared request budget; steady-state scans perform zero cache writes and take no exclusive lock). Lock timeouts return `IO_ERROR` without committing on explicit write/read; auto-delivery degrades before output with a plain-text notice without clobbering confirmed baselines, and preserves pending state if post-output confirmation fails.
+  - Cuenib never migrates or cleans up legacy memory stores; unknown non-empty roots, v1/corrupt markers, reparse points, or hard links return `ROOT_CONFLICT` / `SCOPE_DENIED` / `UNSAFE_REPLACE` without overwriting anything.
+- **DeepSeek Harness (DSH) native integration**:
+  - Delivered as a separate native Cordis Host bundle (`@local/cuenib`, built from `plugin/dsh/`) invoking the bundled `cuenib.exe dsh` over a short-lived private stdin/stdout pipe (locked once to the `dsh` host identity).
 
 ## Installation (Windows x64)
 
@@ -51,7 +54,20 @@ pwsh -File scripts/check-dsh-package.ps1
 node --test tests/dsh/*.test.mjs
 ```
 
-The two packaging scripts produce mutually exclusive archives (`dist/cuenib-windows-x64.zip` and `dist/cuenib-dsh-windows-x64.zip`) with SHA-256 checksums, then run smoke tests in temporary paths containing spaces and Chinese characters (plus `agy plugin validate --strict` when `agy` is available). Disabling, upgrading, or uninstalling either plugin leaves `~/.gemini/cuenib/` and `~/.dsh/cuenib/` intact.
+The two packaging scripts produce mutually exclusive archives (`dist/cuenib-windows-x64.zip` and `dist/cuenib-dsh-windows-x64.zip`) with SHA-256 checksums, then run smoke tests in temporary paths containing spaces and Chinese characters (plus `agy plugin validate --strict` when `agy` is available). Disabling, upgrading, or uninstalling either plugin leaves `~/.cuenib/` (and any legacy stores) intact.
+
+## Manual upgrade and merge (from separate v0.3.x stores to `~/.cuenib/`)
+
+1. **Prerequisites & backup**: Close all old and new hosts and related processes, then back up source stores (`~/.gemini/cuenib/`, `~/.dsh/cuenib/`) and any existing target store in full. Verify v2 markers and absence of unsafe links; stop if pending `.tx-*` journals, staging dirs, or ambiguous ownership files appear, and resolve them on an isolated copy first. Always **exclude** `runtime/`, `.lock`, and `.tmp` files.
+2. **Single-store copy (empty target only)**:
+   - *Path A*: Copy a valid v2 `cuenib.root.json` first, then copy `global/` and `projects/` (keeping `.workspace.json`, valid `.meta.json`, `.trash/`, and `.trash-meta.json`). Copying only knowledge dirs without `cuenib.root.json` returns `ROOT_CONFLICT` and leaves originals untouched.
+   - *Path B*: Start the new build once to initialize an empty `~/.cuenib/`, exit completely, then copy `global/` and `projects/` while keeping the target `cuenib.root.json`.
+3. **Dual-store merge (on isolated copies, never overwrite whole folders)**:
+   - Merge `global/` only with `global/`. Verify project folder keys and `.workspace.json` refer to the same canonical full path; stop if ownership disagrees.
+   - Match active notes by normalized name and resolve same-name/different-content conflicts manually (renames must update both filename and Frontmatter `name`).
+   - Pick each `.meta.json` entry from the chosen source to preserve `summaryStale` warnings; rebuild baseline only after reviewing both summary and body on manually merged notes.
+   - Merge `.trash/` and `.trash-meta.json` by `trashId`; stop and preserve both copies on conflicting content or metadata for the same `trashId`.
+4. **Activation & rollback**: Verify active entries, trash entries, and project ownership before enabling. Unupgraded v0.3.x plugins keep writing to legacy directories and do not sync to `~/.cuenib/`. To roll back, disable the new build and preserve the scene without overwriting legacy stores.
 
 ## Maintaining memories
 
@@ -59,7 +75,9 @@ On the first catalog delivery in a new session, even an empty catalog reminds th
 
 In Chinese, “请记住，以后不要保存明文密码” asks the agent to remember a rule against storing plaintext passwords. “不要把这次的结果写入记忆” suppresses reminders. If AGY cannot persist that choice at turn start, Cuenib checks it again when a later call supplies the same request and saves the flag once the session state is writable.
 
-Both hosts block direct file-write and patch tools from mutating the Cuenib storage root while leaving read-only and shell tools unaffected. Conflict and precondition errors include the current revision or conflicting ID with the next step to self-correct. Diagnostics and catalog content take priority when space is limited.
+Both hosts block direct file-write and patch tools from mutating `~/.cuenib/` (both knowledge dirs and all host `runtime/` subdirs), while leaving read-only tools, shell tools, adjacent same-prefix folders, and deprecated legacy directories unaffected. Conflict and precondition errors include the current revision or conflicting ID with the next step to self-correct. Diagnostics and catalog content take priority when space is limited.
+
+Because knowledge is shared across hosts, prefer host-agnostic conventions and lessons; when recording a host-specific tip, prefix its summary with `"仅 AGY："` / `"仅 DSH："` (or host tag).
 
 Agents should check for duplicates, skip temporary requests and sensitive information, and respect instructions against saving. Project conventions belong only to the current project. The reminder itself saves no conversation and cannot guarantee a tool call. To verify a saved convention, ask the agent to list and read it in a new session.
 
