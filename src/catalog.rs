@@ -887,6 +887,222 @@ fn scan_internal(
     })
 }
 
+pub(crate) struct ExtractorCatalogEntry {
+    pub entry: Entry,
+    pub mtime_nanos: u128,
+}
+
+pub(crate) struct ExtractorReadResult {
+    pub record: Record,
+    pub stamp: crate::host::ReadStamp,
+}
+
+/// Scans active global and project (if provided) entries under shared `ScopeLock`
+/// without reading or mutating `SessionState`. Captures NTFS mtime for budget ordering.
+pub(crate) fn scan_for_extractor(
+    root: &Path,
+    project: Option<&str>,
+) -> Result<Vec<ExtractorCatalogEntry>> {
+    let mut entries = Vec::new();
+    let scopes: Vec<Scope> = if project.is_some() {
+        vec![Scope::Project, Scope::Global]
+    } else {
+        vec![Scope::Global]
+    };
+
+    for scope in scopes {
+        let dir = scope_dir(root, project, scope)?;
+        let Some(dir_meta) = probe_symlink_metadata(&dir)
+            .map_err(|err| CuenibError::io(format!("failed to inspect scope directory: {err}")))?
+        else {
+            continue;
+        };
+        if meta_is_reparse_point(&dir_meta) {
+            return Err(CuenibError::scope_denied(
+                "scope directory is a reparse point",
+            ));
+        }
+        if !dir_meta.is_dir() {
+            return Err(CuenibError::io("scope path is not a directory"));
+        }
+
+        let lock_opt = crate::windows::ScopeLock::shared(&dir)?;
+        if scope == Scope::Project
+            && let Some(path) = project
+        {
+            crate::scope::verify_project_dir(&dir, path)?;
+        }
+
+        let loaded_meta = match load_meta_cache_checked(&dir)? {
+            MetaLoadState::Loaded(c) => Some(c),
+            _ => None,
+        };
+        let rd = match fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(err) => {
+                drop(lock_opt);
+                return Err(CuenibError::io(format!(
+                    "failed to read scope directory: {err}"
+                )));
+            }
+        };
+        let paths = match collect_dir_paths(rd.map(|res| res.map(|e| e.path()))) {
+            Ok(p) => p,
+            Err(err) => {
+                drop(lock_opt);
+                return Err(err);
+            }
+        };
+
+        let mut seen_lower = HashSet::new();
+        for path in paths {
+            let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if file_name.starts_with('.') || file_name.contains(".tx-") {
+                continue;
+            }
+            let Some(stem) = file_name.strip_suffix(".md") else {
+                continue;
+            };
+            if !is_valid_memory_id(stem) {
+                continue;
+            }
+            let Ok(Some(entry_meta)) = probe_symlink_metadata(&path) else {
+                continue;
+            };
+            if meta_is_reparse_point(&entry_meta) || !entry_meta.is_file() {
+                continue;
+            }
+            if verify_contained_file(&dir, &path).is_err() {
+                continue;
+            }
+            if !seen_lower.insert(stem.to_ascii_lowercase()) {
+                continue;
+            }
+            let mtime_nanos = entry_meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let Ok((raw, _)) = crate::windows::read_instance(&path) else {
+                continue;
+            };
+            let revision = sha256_hex(&raw);
+            let Ok((name, description, body)) = parse_memory_bytes(&raw) else {
+                continue;
+            };
+            if !is_valid_memory_id(&name) || stem != name {
+                continue;
+            }
+            let s_hash = summary_hash(&name, &description);
+            let b_hash = body_hash(&body);
+            let summary_stale = loaded_meta
+                .as_ref()
+                .and_then(|c| c.entries.get(stem))
+                .is_some_and(|prev| prev.summary_hash == s_hash && prev.body_hash != b_hash);
+
+            entries.push(ExtractorCatalogEntry {
+                entry: Entry {
+                    scope,
+                    id: stem.to_string(),
+                    revision,
+                    name,
+                    description,
+                    summary_stale,
+                    needs_read: false,
+                    trash_id: None,
+                },
+                mtime_nanos,
+            });
+        }
+        drop(lock_opt);
+    }
+
+    Ok(entries)
+}
+
+/// Reads an active memory entry under shared `ScopeLock` for the background extractor,
+/// returning both the parsed record and an in-memory `ReadStamp` without touching `SessionState`.
+pub(crate) fn read_for_extractor(
+    root: &Path,
+    project: Option<&str>,
+    item: &MemoryRef,
+) -> Result<ExtractorReadResult> {
+    if !is_valid_memory_id(&item.id) {
+        return Err(CuenibError::invalid_input("invalid memory id"));
+    }
+    let dir = scope_dir(root, project, item.scope)?;
+    if probe_symlink_metadata(&dir)
+        .map_err(|err| CuenibError::io(format!("failed to inspect scope directory: {err}")))?
+        .is_none()
+    {
+        return Err(CuenibError::not_found("memory entry not found"));
+    }
+
+    let lock_opt = crate::windows::ScopeLock::shared(&dir)?;
+    if item.scope == Scope::Project
+        && let Some(path) = project
+    {
+        crate::scope::verify_project_dir(&dir, path)?;
+    }
+
+    let path = dir.join(format!("{}.md", item.id));
+    match probe_symlink_metadata(&path) {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            drop(lock_opt);
+            return Err(CuenibError::not_found("memory entry not found"));
+        }
+        Err(err) => {
+            drop(lock_opt);
+            return Err(CuenibError::io(format!(
+                "failed to inspect memory path: {err}"
+            )));
+        }
+    }
+    verify_contained_file(&dir, &path)?;
+
+    let (raw, instance) = crate::windows::read_instance(&path)?;
+    let revision = sha256_hex(&raw);
+    let (name, description, body) = parse_memory_bytes(&raw)?;
+    if !is_valid_memory_id(&name) || item.id != name {
+        return Err(CuenibError::invalid_input(
+            "memory name does not match its filename",
+        ));
+    }
+    let s_hash = summary_hash(&name, &description);
+    let b_hash = body_hash(&body);
+    let summary_stale = match load_meta_cache_checked(&dir)? {
+        MetaLoadState::Loaded(cache) => cache
+            .entries
+            .get(&item.id)
+            .is_some_and(|prev| prev.summary_hash == s_hash && prev.body_hash != b_hash),
+        _ => false,
+    };
+
+    drop(lock_opt);
+
+    Ok(ExtractorReadResult {
+        record: Record {
+            entry: Entry {
+                scope: item.scope,
+                id: item.id.clone(),
+                revision: revision.clone(),
+                name,
+                description,
+                summary_stale,
+                needs_read: false,
+                trash_id: None,
+            },
+            body,
+            warnings: Vec::new(),
+        },
+        stamp: crate::host::ReadStamp { revision, instance },
+    })
+}
+
 pub fn read(ctx: &crate::contracts::Context, item: &MemoryRef) -> Result<Record> {
     read_inner(ctx, item, false)
 }

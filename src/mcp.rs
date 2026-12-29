@@ -1,5 +1,5 @@
 use crate::contracts::{BINDING_FIELD, CuenibError, Result};
-use crate::host::{bind, strip_internal_fields};
+use crate::host::bind_call;
 use crate::operations;
 use rmcp::ErrorData as McpError;
 use rmcp::handler::server::ServerHandler;
@@ -109,8 +109,8 @@ impl CuenibServer {
                 "arguments": args,
                 "_meta": meta,
             });
-            let ctx = match bind(&bind_input) {
-                Ok(ctx) => ctx,
+            let (ctx, clean_args) = match bind_call(&bind_input) {
+                Ok(bound) => bound,
                 Err(err) => return Self::json_err(&err),
             };
             if let Some(obj) = args.as_object()
@@ -121,7 +121,6 @@ impl CuenibServer {
                 ));
             }
 
-            let clean_args = strip_internal_fields(&args);
             let root = match crate::host::ensure_root_initialized() {
                 Ok(root) => root,
                 Err(err) => return Self::json_err(&err),
@@ -132,9 +131,26 @@ impl CuenibServer {
             };
             match operations::execute(&ctx, name, &clean_args) {
                 Ok(val) => {
-                    let is_mutation =
-                        matches!(name, "memory_write" | "memory_forget" | "memory_restore");
-                    crate::host::record_tool_activity_locked(&root, &ctx.session, is_mutation);
+                    if name == "memory_write"
+                        && let (Some(scope_str), Some(id), Some(revision)) = (
+                            val.get("scope").and_then(Value::as_str),
+                            val.get("id").and_then(Value::as_str),
+                            val.get("revision").and_then(Value::as_str),
+                        )
+                    {
+                        let scope = if scope_str == "global" {
+                            crate::contracts::Scope::Global
+                        } else {
+                            crate::contracts::Scope::Project
+                        };
+                        crate::host::record_explicit_write_locked(
+                            &root,
+                            &ctx.session,
+                            scope,
+                            id,
+                            revision,
+                        );
+                    }
                     Self::json_ok(val)
                 }
                 Err(err) => Self::json_err(&err),

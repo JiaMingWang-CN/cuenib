@@ -217,7 +217,7 @@ fn benchmark_sizes_10_50_100_500_1000_fit_budget_and_dedup_same_name() {
 }
 
 #[test]
-fn first_empty_catalog_guides_once_without_persisting_a_note() {
+fn first_empty_catalog_preserves_directory_status() {
     let mut fx = Fixture::new("first-empty");
     let ws = fx.base_dir.join("project");
     fs::create_dir_all(&ws).unwrap();
@@ -228,25 +228,42 @@ fn first_empty_catalog_guides_once_without_persisting_a_note() {
     let first = fx.hook(request.clone());
     let msg = first["injectSteps"][0]["systemMessage"]["systemMessage"]
         .as_str()
-        .expect("empty workspace needs initial guidance");
-    assert!(msg.contains("memory_list({})") && msg.contains("memory_write"));
-    assert!(msg.contains("project") && msg.len() < 768);
+        .expect("empty workspace needs an initial catalog");
+    assert_eq!(msg, "Cuenib: No saved memories.");
+    assert!(
+        !msg.contains("\"items\"")
+            && !msg.contains("\"renderedBytes\"")
+            && !msg.contains("\"warn\"")
+            && !msg.contains("\"next\"")
+    );
+    assert!(!msg.contains("memory_write") && !msg.contains("memory_list"));
     assert_eq!(fx.hook(request.clone()), json!({}));
     assert_eq!(fx.hook(json!({"hookEventName":"PreInvocation"})), json!({}));
     let list = fx.call_bound("first", std::slice::from_ref(&ws), "memory_list", json!({}));
     assert_eq!(list["items"], json!([]));
     let global = fx.hook(json!({"hookEventName":"PreInvocation","conversationId":"global"}));
-    assert!(global.to_string().contains("仅全局"));
+    assert!(global.to_string().contains("Global scope only"));
     let dir = fx.root_dir().join("global");
     fs::write(dir.join("bad.md"), "BROKEN_PRIVATE").unwrap();
     let warning = fx.hook(request.clone()).to_string();
-    assert!(warning.contains("诊断提示") && !warning.contains("BROKEN_PRIVATE"));
+    assert!(
+        warning.contains("Warning: skipped 1 invalid memory file.")
+            && !warning.contains("BROKEN_PRIVATE")
+    );
     assert_eq!(fx.hook(request.clone()), json!({}));
     fs::remove_file(dir.join("bad.md")).unwrap();
     write_memory(&dir, "note", "note", "摘要", "PRIVATE_BODY");
-    let update = fx.hook(request).to_string();
-    assert!(update.contains("摘要") && !update.contains("PRIVATE_BODY"));
-    assert!(!update.contains("memory_write"));
+    let update = fx.hook(request)["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .expect("expected update message")
+        .to_string();
+    assert!(
+        update.contains("Cuenib: Use memory_read for details.")
+            && update.contains("Changes: added 1, modified 0, removed 0.")
+            && update.contains("[global] note — 摘要")
+            && !update.contains("PRIVATE_BODY")
+    );
+    assert!(!update.contains("memory_write") && !update.contains("Proactively save"));
 }
 
 #[test]
@@ -361,7 +378,14 @@ fn pre_invocation_lifecycle_dedup_switch_recovery_and_summary_stale() {
     let delta_msg = h_delta["injectSteps"][0]["systemMessage"]["systemMessage"]
         .as_str()
         .expect("expected delta injection");
-    assert!(delta_msg.contains("note-a") || delta_msg.contains("note-b"));
+    assert!(
+        delta_msg.contains("[global] note-a — 摘要 A [summary stale]"),
+        "got: {delta_msg}"
+    );
+    assert!(
+        delta_msg.contains("[global] note-b — 摘要 B [summary stale, needs read]"),
+        "got: {delta_msg}"
+    );
 
     // Switching workspace immediately invalidates old index even if invocationNum=1
     let h_switch = fx.hook(json!({
@@ -409,16 +433,19 @@ fn pre_invocation_lifecycle_dedup_switch_recovery_and_summary_stale() {
     let empty_msg = h_empty["injectSteps"][0]["systemMessage"]["systemMessage"]
         .as_str()
         .expect("expected 2->0 invalidation notice");
-    assert!(empty_msg.contains("移除 2"), "got: {empty_msg}");
+    assert!(
+        empty_msg.contains("Cuenib: No saved memories.") && empty_msg.contains("removed 2"),
+        "got: {empty_msg}"
+    );
 }
 
 #[test]
-fn agy_interval_and_long_loop_reminders_reset_on_tool_activity() {
+fn agy_long_turns_and_memory_tools_do_not_inject_legacy_write_prompts() {
     let mut fx = Fixture::new("agy-reminders");
     let ws = fx.base_dir.join("ws-rem");
     fs::create_dir_all(&ws).unwrap();
 
-    // First turn delivers empty catalog with checklist hint
+    // First turn delivers the empty catalog without a checklist hint
     let h0 = fx.hook(json!({
         "hookEventName": "PreInvocation",
         "conversationId": "sess-r",
@@ -429,7 +456,12 @@ fn agy_interval_and_long_loop_reminders_reset_on_tool_activity() {
     let msg0 = h0["injectSteps"][0]["systemMessage"]["systemMessage"]
         .as_str()
         .expect("expected initial catalog");
-    assert!(msg0.contains("清单"), "expected checklist hint: {msg0}");
+    assert!(
+        msg0.contains("Cuenib: No saved memories.")
+            && !msg0.contains("checklist")
+            && !msg0.contains("清单"),
+        "{msg0}"
+    );
 
     // Turns 2..8 stay silent (initialNumSteps strictly increases)
     for step in 2..=8u64 {
@@ -443,7 +475,7 @@ fn agy_interval_and_long_loop_reminders_reset_on_tool_activity() {
         assert_eq!(h, json!({}), "step={step} should stay silent");
     }
 
-    // Repeating same initialNumSteps does not advance counter
+    // Replaying the same PreInvocation leaves the catalog unchanged.
     let h_dup = fx.hook(json!({
         "hookEventName": "PreInvocation",
         "conversationId": "sess-r",
@@ -453,7 +485,7 @@ fn agy_interval_and_long_loop_reminders_reset_on_tool_activity() {
     }));
     assert_eq!(h_dup, json!({}));
 
-    // 8th new turn triggers short interval reminder
+    // Legacy interval & long-loop proactive reminders are removed.
     let h9 = fx.hook(json!({
         "hookEventName": "PreInvocation",
         "conversationId": "sess-r",
@@ -461,12 +493,8 @@ fn agy_interval_and_long_loop_reminders_reset_on_tool_activity() {
         "invocationNum": 0,
         "initialNumSteps": 9
     }));
-    let msg9 = h9["injectSteps"][0]["systemMessage"]["systemMessage"]
-        .as_str()
-        .expect("expected interval reminder");
-    assert!(msg9.contains("memory_list({})"), "got: {msg9}");
+    assert_eq!(h9, json!({}), "legacy interval reminder must be removed");
 
-    // Long loop triggers once at invocationNum >= 10
     let hl1 = fx.hook(json!({
         "hookEventName": "PreInvocation",
         "conversationId": "sess-r",
@@ -474,12 +502,7 @@ fn agy_interval_and_long_loop_reminders_reset_on_tool_activity() {
         "invocationNum": 10,
         "initialNumSteps": 20
     }));
-    assert!(
-        hl1["injectSteps"][0]["systemMessage"]["systemMessage"]
-            .as_str()
-            .unwrap()
-            .contains("连续执行多步")
-    );
+    assert_eq!(hl1, json!({}), "legacy long-loop reminder must be removed");
     let hl2 = fx.hook(json!({
         "hookEventName": "PreInvocation",
         "conversationId": "sess-r",
@@ -489,8 +512,7 @@ fn agy_interval_and_long_loop_reminders_reset_on_tool_activity() {
     }));
     assert_eq!(hl2, json!({}));
 
-    // Calling read-only memory_list returns a just-in-time hint and resets the interval counter,
-    // without muting the long-loop wrap-up reminder.
+    // Explicit memory_list still provides the usage hint.
     let list_res = fx.call_bound(
         "sess-r",
         std::slice::from_ref(&ws),
@@ -517,15 +539,13 @@ fn agy_interval_and_long_loop_reminders_reset_on_tool_activity() {
         "invocationNum": 10,
         "initialNumSteps": 31
     }));
-    assert!(
-        h_loop_after_read["injectSteps"][0]["systemMessage"]["systemMessage"]
-            .as_str()
-            .unwrap()
-            .contains("连续执行多步"),
-        "read-only memory_list must not mute long-loop reminder: {h_loop_after_read}"
+    assert_eq!(
+        h_loop_after_read,
+        json!({}),
+        "legacy long-loop reminder must be removed: {h_loop_after_read}"
     );
 
-    // Next turn after mutating memory_write silences the long-loop reminder for that turn.
+    // A successful memory_write does not cause a write prompt during a later step.
     let _ = fx.hook(json!({
         "hookEventName": "PreInvocation",
         "conversationId": "sess-r",
@@ -607,7 +627,7 @@ fn injected_text(resp: &serde_json::Value) -> Option<&str> {
 }
 
 #[test]
-fn agy_task_memory_stage_wrapup_boundaries_and_cooldown() {
+fn agy_checklist_progress_does_not_inject_legacy_write_prompts() {
     let mut fx = Fixture::new("agy-task-boundaries");
     let ws = fx.base_dir.join("ws-tb");
     fs::create_dir_all(&ws).unwrap();
@@ -615,7 +635,7 @@ fn agy_task_memory_stage_wrapup_boundaries_and_cooldown() {
     // Turn 1: initial catalog delivery (first-turn conflict with correction signal does not stack)
     let first = pre_inv(&fx, "s-b", &ws, 0, 1, Some("以后默认统一用 pnpm"));
     let first_msg = injected_text(&first).expect("initial catalog");
-    assert!(first_msg.contains("Cuenib 记忆目录"));
+    assert!(first_msg.contains("Cuenib: No saved memories."));
     assert!(!first_msg.contains("偏好变更"));
 
     // Fast two-item completion before invocation 8 -> silent
@@ -643,11 +663,11 @@ fn agy_task_memory_stage_wrapup_boundaries_and_cooldown() {
         post_steps(&fx, "s-b", &ws, "c3", 4, steps_done.clone(), None),
         json!({})
     );
-    // Wrapup candidate arrives before inv=7 (< 8) -> discarded; inv=8 must NOT replay it
+    // Completion before the old reminder threshold still produces no prompt.
     assert_eq!(pre_inv(&fx, "s-b", &ws, 7, 5, None), json!({}));
     assert_eq!(pre_inv(&fx, "s-b", &ws, 8, 6, None), json!({}));
 
-    // Turn 2: stage at inv=8, wrapup blocked at distance 9 (inv=17), allowed at distance 10 (inv=18)
+    // Verify multiple checklist changes and a replacement checklist in the next turn.
     assert_eq!(
         pre_inv(&fx, "s-b", &ws, 0, 10, Some("排查并修复")),
         json!({})
@@ -674,19 +694,16 @@ fn agy_task_memory_stage_wrapup_boundaries_and_cooldown() {
         json!({})
     );
     let stage = pre_inv(&fx, "s-b", &ws, 8, 14, None);
-    assert!(
-        injected_text(&stage).unwrap_or("").contains("下次易重犯"),
-        "expected stage reminder at inv=8, got: {stage}"
-    );
+    assert_eq!(stage, json!({}), "legacy stage reminder must be removed");
     // Subsequent step without new progress is silent
     assert_eq!(pre_inv(&fx, "s-b", &ws, 9, 15, None), json!({}));
-    // Wrapup at inv=17 (distance 9 < 10) is skipped and discarded
+    // Completion produces no prompt.
     assert_eq!(
         post_steps(&fx, "s-b", &ws, "t2-3", 16, steps_done.clone(), None),
         json!({})
     );
     assert_eq!(pre_inv(&fx, "s-b", &ws, 17, 17, None), json!({}));
-    // Reset checklist and finish again at inv=18 (distance 10 >= 10)
+    // Complete a replacement checklist.
     let steps_b_init = json!([
         { "title": "核对配置", "status": "in_progress" },
         { "title": "执行验证", "status": "pending" }
@@ -704,11 +721,8 @@ fn agy_task_memory_stage_wrapup_boundaries_and_cooldown() {
         json!({})
     );
     let wrapup = pre_inv(&fx, "s-b", &ws, 18, 20, None);
-    assert!(
-        injected_text(&wrapup).unwrap_or("").contains("全部完成"),
-        "expected wrapup reminder at inv=18, got: {wrapup}"
-    );
-    // After wrapup, rebuilding checklist never re-opens autonomous reminders in the same turn
+    assert_eq!(wrapup, json!({}), "legacy wrapup reminder must be removed");
+    // Replacing the completed checklist also leaves the catalog output unchanged.
     assert_eq!(
         post_steps(&fx, "s-b", &ws, "t2-6", 21, steps_init, None),
         json!({})
@@ -719,7 +733,7 @@ fn agy_task_memory_stage_wrapup_boundaries_and_cooldown() {
     );
     assert_eq!(pre_inv(&fx, "s-b", &ws, 35, 23, None), json!({}));
 
-    // Turn 3: mutation cooldown skips 5 calls after write, allows new change on 6th call
+    // Checklist updates after an explicit write still produce no prompt.
     assert_eq!(pre_inv(&fx, "s-b", &ws, 0, 40, Some("继续优化")), json!({}));
     let steps_c_init = json!([
         { "id": "a", "title": "步骤一", "status": "in_progress" },
@@ -739,13 +753,13 @@ fn agy_task_memory_stage_wrapup_boundaries_and_cooldown() {
         "memory_write",
         json!({
             "scope": "project",
-            "id": "cooldown-note",
+            "id": "explicit-note",
             "expectAbsent": true,
-            "note": { "name": "cooldown-note", "description": "desc", "body": "body" }
+            "note": { "name": "explicit-note", "description": "desc", "body": "body" }
         }),
     );
     assert_eq!(wr["status"], "created");
-    // Anchor cooldown on call 8 (skips 8, 9, 10, 11, 12; call 13 is the 6th call)
+    // Check steps inside and beyond the former mutation cooldown.
     let _ = pre_inv(&fx, "s-b", &ws, 8, 41, None);
     assert_eq!(
         post_steps(&fx, "s-b", &ws, "t3-1", 42, steps_c_init, None),
@@ -760,15 +774,16 @@ fn agy_task_memory_stage_wrapup_boundaries_and_cooldown() {
         post_steps(&fx, "s-b", &ws, "t3-3", 45, steps_c_done, None),
         json!({})
     );
-    let after_cd = pre_inv(&fx, "s-b", &ws, 13, 46, None);
-    assert!(
-        injected_text(&after_cd).unwrap_or("").contains("全部完成"),
-        "expected wrapup on 6th call after mutation cooldown, got: {after_cd}"
+    let after_write = pre_inv(&fx, "s-b", &ws, 13, 46, None);
+    assert_eq!(
+        after_write,
+        json!({}),
+        "legacy wrapup reminder must be removed: {after_write}"
     );
 }
 
 #[test]
-fn agy_task_memory_signals_suppression_checklist_edge_cases_and_legacy_state() {
+fn agy_catalog_delivery_accepts_legacy_session_state() {
     let fx = Fixture::new("agy-task-edges");
     let ws = fx.base_dir.join("ws-te");
     let ws2 = fx.base_dir.join("ws-te2");
@@ -791,9 +806,9 @@ fn agy_task_memory_signals_suppression_checklist_edge_cases_and_legacy_state() {
         );
     }
 
-    // Explicit correction triggers once per new input; duplicate inv=0 does not repeat
+    // Explicit correction no longer injects legacy proactive write reminder.
     let sig = pre_inv(&fx, "s-e", &ws, 0, 9, Some("以后默认统一用 pnpm"));
-    assert!(injected_text(&sig).unwrap_or("").contains("偏好变更"));
+    assert_eq!(sig, json!({}));
     assert_eq!(
         pre_inv(&fx, "s-e", &ws, 0, 9, Some("以后默认统一用 pnpm")),
         json!({})
@@ -803,11 +818,11 @@ fn agy_task_memory_signals_suppression_checklist_edge_cases_and_legacy_state() {
         json!({})
     );
 
-    // Suppression ("禁止记忆" / "只读" / "仅本次") mutes entire turn even for checklist & long loop
+    // Explicit privacy requests and task-local constraints never inject legacy reminders
     for (base_step, text) in [
         (20, "禁止记忆，帮我检查一下"),
-        (40, "只读模式排查这个问题"),
-        (60, "仅本次临时用一下，记住这个参数也别存"),
+        (40, "请只读检查，以后默认用 pnpm"),
+        (60, "仅本次临时用一下，此参数不要保存到记忆"),
     ] {
         assert_eq!(
             pre_inv(&fx, "s-e", &ws, 0, base_step, Some(text)),
@@ -893,10 +908,10 @@ fn agy_task_memory_signals_suppression_checklist_edge_cases_and_legacy_state() {
         json!({})
     );
     let first_stage = pre_inv(&fx, "s-e", &ws, 8, 93, None);
-    assert!(
-        injected_text(&first_stage)
-            .unwrap_or("")
-            .contains("下次易重犯")
+    assert_eq!(
+        first_stage,
+        json!({}),
+        "legacy stage reminder must be removed"
     );
     assert_eq!(
         post_steps(&fx, "s-e", &ws, "rv-3", 94, r_init, None),
@@ -965,7 +980,7 @@ fn agy_task_memory_signals_suppression_checklist_edge_cases_and_legacy_state() {
     assert_eq!(after_legacy["lastRead"]["global:keep"]["revision"], "r1");
     assert_eq!(after_legacy["deliveredDigest"], "abc");
 
-    // Switching workspace invalidates pending candidate
+    // A workspace switch refreshes the directory after prior checklist activity.
     assert_eq!(pre_inv(&fx, "s-e", &ws, 0, 110, Some("切区前")), json!({}));
     assert_eq!(
         post_steps(
@@ -998,7 +1013,16 @@ fn agy_task_memory_signals_suppression_checklist_edge_cases_and_legacy_state() {
         json!({})
     );
     let switch = pre_inv(&fx, "s-e", &ws2, 8, 113, None);
-    assert!(injected_text(&switch).unwrap_or("").contains("切换"));
+    assert!(
+        injected_text(&switch)
+            .unwrap_or("")
+            .contains("Workspace changed")
+    );
+    assert!(
+        !injected_text(&switch)
+            .unwrap_or("")
+            .contains("Proactively save")
+    );
 }
 
 struct ReadonlyGuard {
@@ -1042,7 +1066,7 @@ fn has_session_tmp_files(sessions_dir: &Path) -> bool {
 }
 
 #[test]
-fn agy_readonly_session_state_stops_optional_reminders_and_cleans_temp_files() {
+fn agy_readonly_session_state_leaves_no_temporary_files() {
     let mut fx = Fixture::new("agy-readonly-state");
     let ws = fx.base_dir.join("ws-ro");
     fs::create_dir_all(&ws).unwrap();
@@ -1061,7 +1085,7 @@ fn agy_readonly_session_state_stops_optional_reminders_and_cleans_temp_files() {
         { "title": "步骤乙", "status": "done" }
     ]);
 
-    // 1. Stage candidate while session state is read-only
+    // 1. Checklist progress with read-only session state
     let _ = pre_inv(&fx, "s-ro-stage", &ws, 0, 1, Some("开始"));
     assert_eq!(
         post_steps(&fx, "s-ro-stage", &ws, "st-1", 2, steps_init.clone(), None),
@@ -1086,13 +1110,11 @@ fn agy_readonly_session_state_stops_optional_reminders_and_cleans_temp_files() {
         );
     }
     stage_guard.unlock();
-    // AGY PostToolUse lacks invocationNum, so we cannot distinguish whether the
-    // old candidate expired during the unwriteable window without sidecar state.
-    // Verify it is at most consumed once and never loops on inv=12.
+    // Restoring write access does not trigger a write prompt.
     let _ = pre_inv(&fx, "s-ro-stage", &ws, 11, 20, None);
     assert_eq!(pre_inv(&fx, "s-ro-stage", &ws, 12, 21, None), json!({}));
 
-    // 2. Wrapup candidate while read-only
+    // 2. Checklist completion with read-only session state
     let _ = pre_inv(&fx, "s-ro-wrap", &ws, 0, 1, Some("开始"));
     assert_eq!(
         post_steps(&fx, "s-ro-wrap", &ws, "wr-1", 2, steps_init, None),
@@ -1108,7 +1130,7 @@ fn agy_readonly_session_state_stops_optional_reminders_and_cleans_temp_files() {
     assert!(!has_session_tmp_files(&sessions_dir));
     wrap_guard.unlock();
 
-    // 3. Correction reminder while read-only, plus MCP memory_write still succeeds
+    // 3. A correction with read-only session state and a successful explicit write
     let _ = pre_inv(&fx, "s-ro-cor", &ws, 0, 1, Some("初始化"));
     let cor_path = cuenib::host::session_state_path(&fx.root_dir(), "s-ro-cor");
     let cor_guard = ReadonlyGuard::lock(&cor_path);
@@ -1117,7 +1139,7 @@ fn agy_readonly_session_state_stops_optional_reminders_and_cleans_temp_files() {
         json!({})
     );
     assert!(!has_session_tmp_files(&sessions_dir));
-    // No-checklist long-loop fallback while read-only
+    // Later calls also leave no temporary files.
     assert_eq!(pre_inv(&fx, "s-ro-cor", &ws, 10, 4, None), json!({}));
     assert!(!has_session_tmp_files(&sessions_dir));
     // MCP memory_write still writes the note on disk even when session JSON is read-only
@@ -1134,22 +1156,25 @@ fn agy_readonly_session_state_stops_optional_reminders_and_cleans_temp_files() {
     );
     assert_eq!(wr["status"], "created");
     cor_guard.unlock();
-    // Same turn inv=1 does not replay skipped correction; incremental catalog delivers first, then next turn works normally
+    // The added entry appears in the next catalog delta.
     assert_eq!(pre_inv(&fx, "s-ro-cor", &ws, 1, 5, None), json!({}));
     let inc = pre_inv(&fx, "s-ro-cor", &ws, 0, 8, Some("继续"));
     assert!(
-        injected_text(&inc).unwrap_or("").contains("增量变更"),
+        injected_text(&inc)
+            .unwrap_or("")
+            .contains("Changes: added 1"),
         "expected incremental catalog for ro-ok: {inc}"
     );
     let next_cor = pre_inv(&fx, "s-ro-cor", &ws, 0, 10, Some("以后默认统一用 bun"));
-    assert!(
-        injected_text(&next_cor).unwrap_or("").contains("偏好变更"),
-        "expected correction reminder after session state becomes writable: {next_cor}"
+    assert_eq!(
+        next_cor,
+        json!({}),
+        "legacy correction reminder must be removed: {next_cor}"
     );
 }
 
 #[test]
-fn agy_recovers_no_save_after_readonly_turn_start() {
+fn agy_readonly_turn_with_no_save_request_injects_no_write_prompt() {
     let fx = Fixture::new("agy-recover-no-save");
     let ws = fx.workspace_dir.clone();
     let session = "s-recover";
@@ -1163,11 +1188,15 @@ fn agy_recovers_no_save_after_readonly_turn_start() {
     // Later calls need not repeat the input once the state is writable again.
     assert_eq!(pre_inv(&fx, session, &ws, 10, 32, None), json!({}));
     let next = pre_inv(&fx, session, &ws, 0, 40, Some("以后统一用 pnpm"));
-    assert!(injected_text(&next).unwrap_or("").contains("偏好变更"));
+    assert_eq!(
+        next,
+        json!({}),
+        "legacy correction reminder must be removed"
+    );
 }
 
 #[test]
-fn agy_clause_scoped_suppression_blocks_negated_saves_without_blocking_corrections() {
+fn agy_correction_and_no_save_requests_do_not_inject_write_prompts() {
     let fx = Fixture::new("agy-clause-suppression");
     let ws = fx.base_dir.join("ws-cs");
     fs::create_dir_all(&ws).unwrap();
@@ -1262,13 +1291,10 @@ fn agy_clause_scoped_suppression_blocks_negated_saves_without_blocking_correctio
     .enumerate()
     {
         let resp = pre_inv(&fx, "s-cs", &ws, 0, 97 + i as u64, Some(text));
-        assert!(
-            injected_text(&resp).unwrap_or("").contains("偏好变更"),
-            "{text}"
-        );
+        assert_eq!(resp, json!({}), "{text}");
     }
 
-    // Positive correction recovers on next turn and triggers once
+    // Positive correction no longer emits legacy proactive reminder.
     let pos = pre_inv(
         &fx,
         "s-cs",
@@ -1277,9 +1303,10 @@ fn agy_clause_scoped_suppression_blocks_negated_saves_without_blocking_correctio
         100,
         Some("记住以后不要用 npm，统一用 pnpm"),
     );
-    assert!(
-        injected_text(&pos).unwrap_or("").contains("偏好变更"),
-        "positive correction must trigger: {pos}"
+    assert_eq!(
+        pos,
+        json!({}),
+        "legacy correction reminder must be removed: {pos}"
     );
     assert_eq!(
         pre_inv(
@@ -1407,7 +1434,7 @@ fn busy_plan_preserves_delivery() {
     let rec_msg = injected_text(&recovered).expect("expected recovered catalog");
     assert!(rec_msg.contains("added-later"), "{rec_msg}");
     assert!(
-        rec_msg.contains("移除 0"),
+        rec_msg.contains("removed 0"),
         "must not report fake removed: {rec_msg}"
     );
 }
@@ -1487,4 +1514,128 @@ fn late_confirm_cannot_replace_newer_delivery() {
             None => std::env::remove_var("HOME"),
         }
     }
+}
+
+#[test]
+fn catalog_injection_plain_text_entries_multiline_and_pagination() {
+    let mut fx = Fixture::new("plain-text-catalog");
+    let ws = fx.base_dir.join("ws-plain");
+    fs::create_dir_all(&ws).unwrap();
+
+    // Initialize storage root before seeding global Markdown files directly.
+    let _ = fx.call_bound("seed", std::slice::from_ref(&ws), "memory_list", json!({}));
+
+    // Seed global + project memories including a multiline summary and name != id.
+    let global_dir = fx.root_dir().join("global");
+    write_memory(
+        &global_dir,
+        "language",
+        "language",
+        "Respond in Simplified Chinese.",
+        "BODY_LANG",
+    );
+    let _ = fx.call_bound(
+        "seed",
+        std::slice::from_ref(&ws),
+        "memory_write",
+        json!({
+            "scope": "project",
+            "id": "compact-table-layout",
+            "expectAbsent": true,
+            "note": {
+                "name": "compact-table-layout",
+                "description": "Prefer compact tables\nover large cards.",
+                "body": "BODY_LAYOUT"
+            }
+        }),
+    );
+    write_memory(
+        &global_dir,
+        "custom-id",
+        "custom-id",
+        "First line\r\nsecond line",
+        "BODY_CUSTOM",
+    );
+
+    let first = pre_inv(&fx, "s-plain", &ws, 0, 1, Some("hi"));
+    let msg = injected_text(&first).expect("expected initial non-empty catalog");
+    assert_eq!(
+        msg,
+        concat!(
+            "Cuenib: Use memory_read for details.\n",
+            "\n",
+            "[global] custom-id — First line second line\n",
+            "[global] language — Respond in Simplified Chinese.\n",
+            "[project] compact-table-layout — Prefer compact tables over large cards."
+        )
+    );
+    assert!(!msg.contains("even when not explicitly requested"));
+    assert!(
+        !msg.contains("\"items\"")
+            && !msg.contains("\"renderedBytes\"")
+            && !msg.contains("BODY_LANG")
+            && !msg.contains("BODY_LAYOUT")
+    );
+
+    // Pagination scenario: many entries exceed 16 KiB in page().
+    let mut fx_big = Fixture::new("plain-text-paginated");
+    let ws_big = fx_big.base_dir.join("ws-big");
+    fs::create_dir_all(&ws_big).unwrap();
+    let _ = fx_big.call_bound(
+        "seed",
+        std::slice::from_ref(&ws_big),
+        "memory_list",
+        json!({}),
+    );
+    let g_big = fx_big.root_dir().join("global");
+    for i in 0..80 {
+        write_memory(
+            &g_big,
+            &format!("entry-{i:03}"),
+            &format!("entry-{i:03}"),
+            &format!(
+                "Summary {i:03}: {}",
+                "detail text for pagination budget ".repeat(8)
+            ),
+            "PRIVATE_BODY",
+        );
+    }
+
+    let first_big = pre_inv(&fx_big, "s-big", &ws_big, 0, 1, Some("hi"));
+    let big_msg = injected_text(&first_big).expect("expected paginated catalog");
+    assert!(
+        big_msg.len() <= MAX_INDEX_BYTES,
+        "injected catalog exceeded 16 KiB: {}",
+        big_msg.len()
+    );
+    assert!(
+        big_msg.contains("Warning: catalog nearing 16 KiB limit"),
+        "expected nearing limit warning: {big_msg}"
+    );
+    let prefix = "call memory_list(cursor=\"";
+    let start = big_msg
+        .find(prefix)
+        .unwrap_or_else(|| panic!("expected pagination cursor in: {big_msg}"))
+        + prefix.len();
+    let end = big_msg[start..]
+        .find("\")")
+        .unwrap_or_else(|| panic!("expected closing quote for cursor in: {big_msg}"))
+        + start;
+    let cursor = &big_msg[start..end];
+    assert!(big_msg.contains("More:"), "expected More footer: {big_msg}");
+
+    // memory_list tool output remains full JSON and accepts the injected cursor.
+    let page2 = fx_big.call_bound(
+        "s-big",
+        std::slice::from_ref(&ws_big),
+        "memory_list",
+        json!({ "cursor": cursor }),
+    );
+    assert!(page2.get("warn").is_some());
+    assert!(page2.get("items").is_some());
+    assert!(page2.get("remainingNames").is_some());
+    assert!(page2.get("remainingDescriptions").is_some());
+    assert!(page2.get("next").is_some());
+    assert!(page2.get("renderedBytes").is_some());
+    assert!(!page2["items"].as_array().unwrap().is_empty());
 }

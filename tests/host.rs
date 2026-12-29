@@ -3,6 +3,159 @@ mod common;
 use common::Fixture;
 use serde_json::json;
 
+fn eager_call(
+    fx: &mut Fixture,
+    tool: &str,
+    mut args: serde_json::Value,
+    hook_summary: Option<&str>,
+    mcp_summary: Option<&str>,
+) -> serde_json::Value {
+    let mut before = args.clone();
+    if let Some(summary) = hook_summary {
+        before["toolSummary"] = json!(summary);
+    }
+    let hook = fx.pre_tool_use(
+        "eager",
+        std::slice::from_ref(&fx.workspace_dir),
+        &format!("mcp_cuenib_cuenib_{tool}"),
+        &before,
+    );
+    args["_cuenibBinding"] = hook["overwrite"]["_cuenibBinding"].clone();
+    if let Some(summary) = mcp_summary {
+        args["toolSummary"] = json!(summary);
+    }
+    fx.call_raw(Some("eager"), tool, args)
+}
+
+#[test]
+fn eager_tool_summary_is_transport_metadata() {
+    let mut fx = Fixture::new("eager-summary");
+    for (i, (pre, post)) in [
+        (Some("List Cuenib memories"), None),
+        (Some("Summary"), Some("Summary")),
+        (None, Some("Added")),
+        (Some("Before"), Some("After")),
+        (None, None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let list = eager_call(&mut fx, "memory_list", json!({}), pre, post);
+        assert_eq!(list["items"].as_array().map(Vec::len), Some(i), "{list}");
+        let id = format!("note-{i}");
+        let mut write = json!({
+            "scope":"project", "id":id, "expectAbsent":true,
+            "note":{"name":id, "description":"test", "body":"original"}
+        });
+        let created = eager_call(&mut fx, "memory_write", write.clone(), pre, post);
+        assert_eq!(created["status"], "created", "{created}");
+        let read = json!({"scope":"project", "id":id});
+        let note = eager_call(&mut fx, "memory_read", read.clone(), pre, post);
+        assert_eq!(note["body"], "original", "{note}");
+        write.as_object_mut().unwrap().remove("expectAbsent");
+        write["base"] = note["revision"].clone();
+        write["note"]["body"] = json!("updated");
+        let updated = eager_call(&mut fx, "memory_write", write, pre, post);
+        assert_eq!(updated["status"], "updated", "{updated}");
+        assert_eq!(updated["previousRevision"], note["revision"]);
+        assert_eq!(
+            eager_call(&mut fx, "memory_read", read, pre, post)["body"],
+            "updated"
+        );
+    }
+}
+
+#[test]
+fn eager_summary_does_not_exempt_other_arguments() {
+    let mut fx = Fixture::new("eager-strict");
+    for args in [json!({"toolSummary":42}), json!({"extra":true})] {
+        let err = eager_call(&mut fx, "memory_list", args, None, None);
+        assert_eq!(err["code"], "INVALID_INPUT", "{err}");
+    }
+    let mut args = json!({
+        "scope":"project", "id":"sample", "expectAbsent":true, "toolSummary":"Save",
+        "note":{"name":"sample", "description":"test", "body":"original"}
+    });
+    let hook = fx.pre_tool_use(
+        "eager",
+        std::slice::from_ref(&fx.workspace_dir),
+        "mcp_cuenib_cuenib_memory_write",
+        &args,
+    );
+    args["_cuenibBinding"] = hook["overwrite"]["_cuenibBinding"].clone();
+    args.as_object_mut().unwrap().remove("toolSummary");
+    args["note"]["body"] = json!("changed");
+    let err = fx.call_raw(Some("eager"), "memory_write", args.clone());
+    assert_eq!(err["code"], "UNTRUSTED", "{err}");
+    args["note"]["toolSummary"] = json!("nested");
+    args.as_object_mut().unwrap().remove("_cuenibBinding");
+    let err = eager_call(&mut fx, "memory_write", args, Some("Save"), None);
+    assert_eq!(err["code"], "INVALID_INPUT", "{err}");
+    assert_eq!(fx.call("memory_list", json!({}))["items"], json!([]));
+}
+
+#[test]
+fn lazy_memory_tools_round_trip_through_call_mcp_tool() {
+    let mut fx = Fixture::new("lazy-tools");
+    let mut call = |tool: &str, args: serde_json::Value| {
+        let hook = fx.pre_tool_use(
+            "lazy",
+            std::slice::from_ref(&fx.workspace_dir),
+            "call_mcp_tool",
+            &json!({"ServerName":"cuenib_cuenib","ToolName":tool,"Arguments":args}),
+        );
+        let bound = hook["overwrite"]["Arguments"].clone();
+        assert!(bound["_cuenibBinding"].is_string(), "{tool}: {hook}");
+        let result = fx.call_raw(Some("lazy"), tool, bound);
+        assert_ne!(result["isError"], json!(true), "{tool}: {result}");
+        result
+    };
+    assert_eq!(call("memory_list", json!({}))["items"], json!([]));
+    call(
+        "memory_write",
+        json!({"scope":"global","id":"lazy","expectAbsent":true,
+            "note":{"name":"lazy","description":"test","body":"original"}}),
+    );
+    let item = json!({"scope":"global","id":"lazy"});
+    let read = call("memory_read", item.clone());
+    let removed = call(
+        "memory_forget",
+        json!({"scope":"global","id":"lazy","base":read["revision"],"reason":"test"}),
+    );
+    let trash = call(
+        "memory_read",
+        json!({"scope":"global","id":removed["trashId"],"trash":true}),
+    );
+    call(
+        "memory_restore",
+        json!({"scope":"global","id":removed["trashId"],"base":trash["revision"],"reason":"test"}),
+    );
+    assert_eq!(call("memory_read", item)["body"], "original");
+}
+
+#[test]
+fn wrapped_tool_summary_is_only_metadata_outside_arguments() {
+    let mut fx = Fixture::new("wrapped-summary");
+    for inner in [json!({}), json!({"toolSummary":"inside"})] {
+        let hook = fx.pre_tool_use(
+            "wrapped",
+            std::slice::from_ref(&fx.workspace_dir),
+            "call_mcp_tool",
+            &json!({
+                "ServerName":"cuenib_cuenib", "ToolName":"memory_list",
+                "toolSummary":"outside", "Arguments":inner
+            }),
+        );
+        let args = hook["overwrite"]["Arguments"].clone();
+        let result = fx.call_raw(Some("wrapped"), "memory_list", args);
+        if inner.get("toolSummary").is_some() {
+            assert_eq!(result["code"], "INVALID_INPUT", "{result}");
+        } else {
+            assert_eq!(result["items"], json!([]), "{result}");
+        }
+    }
+}
+
 #[test]
 fn empty_store_succeeds_from_different_cwd() {
     let mut fx = Fixture::new("empty-cwd");

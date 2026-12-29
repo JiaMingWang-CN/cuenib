@@ -40,7 +40,6 @@ const ENABLED_TOOLS = new Map([
 ]);
 
 const FORBIDDEN_FIELDS = new Set(['_cuenibBinding', 'turbo', 'approved']);
-const MUTATION_TOOLS = new Set(['memory_write', 'memory_forget', 'memory_restore']);
 const FILE_WRITE_TOOLS = new Set([
   'write',
   'edit',
@@ -48,6 +47,12 @@ const FILE_WRITE_TOOLS = new Set([
   'write_file',
   'edit_file',
   'replace',
+]);
+const FILE_READ_CONFIG_TOOLS = new Set([
+  'read',
+  'read_file',
+  'read_image',
+  'str_replace_editor',
 ]);
 
 function resolveDshHome() {
@@ -157,6 +162,37 @@ function isDirectCuenibWrite(exec, tracker) {
   });
 }
 
+function isDirectCuenibConfigRead(exec, tracker) {
+  const toolName = String(exec?.name ?? '').toLowerCase();
+  if (!FILE_READ_CONFIG_TOOLS.has(toolName)) return false;
+  const args = exec?.arguments;
+  if (!args || typeof args !== 'object') return false;
+  const targets = [];
+  for (const key of ['file_path', 'path', 'Path', 'TargetFile', 'target_file']) {
+    if (typeof args[key] === 'string') targets.push(args[key]);
+  }
+  if (targets.length === 0) return false;
+
+  const home = resolveDshHome();
+  const configNorm = normalizePathForGuard(path.join(home, '.cuenib', 'config.json'));
+  let baseDir = process.cwd();
+  if (exec?.agent) {
+    try {
+      const snap = tracker.snapshot(exec.agent);
+      if (snap?.cwd) baseDir = snap.cwd;
+    } catch {
+      // Fallback to process.cwd().
+    }
+  }
+  return targets.some((raw) => {
+    const expanded = expandHomePrefix(raw, home);
+    if (!expanded) return false;
+    const abs = path.isAbsolute(expanded) ? expanded : path.resolve(baseDir, expanded);
+    const norm = normalizePathForGuard(abs);
+    return norm === configNorm;
+  });
+}
+
 function validateBusinessArgs(toolName, schema, args) {
   if (!args || typeof args !== 'object' || Array.isArray(args)) {
     throw makeCuenibError('INVALID_INPUT', 'tool arguments must be a plain object');
@@ -236,6 +272,13 @@ export async function apply(ctx) {
           '禁止直接修改 Cuenib 记忆库目录（~/.cuenib/）。请改用 Cuenib 工具（memory_list / memory_read / memory_write / memory_forget / memory_restore；若在 run_code 模式下请调用 await tools.memory_*）操作。',
       };
     }
+    if (isDirectCuenibConfigRead(exec, tracker)) {
+      return {
+        kind: 'deny',
+        reason:
+          '禁止直接读取 Cuenib 提取器配置文件（~/.cuenib/config.json），以防凭据泄露。如需诊断请让用户运行 `cuenib extractor check`。',
+      };
+    }
     if (!ENABLED_TOOLS.has(exec?.name)) {
       return next();
     }
@@ -273,20 +316,14 @@ export async function apply(ctx) {
   });
   if (typeof preExecuteDispose === 'function') disposers.push(preExecuteDispose);
 
-  const resultDispose = ctx.on('tools/result', (exec, result) => {
+  const resultDispose = ctx.on('tools/result', (exec) => {
     if (typeof exec?.token === 'symbol') {
       clearToken(exec.token);
-    }
-    if (ENABLED_TOOLS.has(exec?.name) && result && !result.isError) {
-      noteToolActivity(exec?.agent?.session, MUTATION_TOOLS.has(exec.name));
-    } else if (exec?.name === 'todo_write') {
-      observeTodoResult(exec, result);
     }
   });
   if (typeof resultDispose === 'function') disposers.push(resultDispose);
 
-  let noteToolActivity = () => {};
-  let observeTodoResult = () => {};
+  let noteMutation = () => {};
   let listTool;
   for (const [toolName, description] of ENABLED_TOOLS.entries()) {
     const schema = schemas[toolName];
@@ -364,7 +401,7 @@ export async function apply(ctx) {
           { v: 1, op: 'invoke', request: callRequest, ticket },
           exec.signal,
         );
-        noteToolActivity(exec?.agent?.session, MUTATION_TOOLS.has(toolName));
+        if (toolName === 'memory_write') noteMutation(exec?.agent, result);
         return result;
       },
     };
@@ -374,8 +411,7 @@ export async function apply(ctx) {
   }
 
   const delivery = registerDelivery(ctx, { tracker, exchange, listTool });
-  noteToolActivity = delivery.noteToolActivity;
-  observeTodoResult = delivery.observeTodoResult;
+  noteMutation = delivery.noteMutation;
   disposers.push(delivery.dispose);
 
   const cleanup = () => {

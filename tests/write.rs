@@ -604,7 +604,7 @@ fn concurrent_agy_hook_checklist_and_mcp_read_write_preserve_state() {
     assert_eq!(stale["isError"], json!(true));
     assert_eq!(stale["code"], "CONFLICT");
 
-    // Verify session state retained deliveredDigest, lastRead, checklist fingerprint, and mutation cooldown
+    // Verify the concurrent callbacks preserved catalog delivery and read proofs.
     let state_path = cuenib::host::session_state_path(&fx.root_dir(), "conc-main");
     let state: serde_json::Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
     assert!(
@@ -616,13 +616,8 @@ fn concurrent_agy_hook_checklist_and_mcp_read_write_preserve_state() {
         "lastRead lost: {state}"
     );
     assert!(
-        state["task"]["checklistFingerprint"].is_string(),
-        "checklist fingerprint lost: {state}"
-    );
-    assert_eq!(
-        state["task"]["mutationCooldownPending"],
-        json!(true),
-        "mutation cooldown lost: {state}"
+        state.get("task").is_none(),
+        "legacy reminder state: {state}"
     );
 }
 

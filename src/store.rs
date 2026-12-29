@@ -98,6 +98,60 @@ fn update_meta_entry(
     }
 }
 
+#[derive(Clone, Copy)]
+enum WriteAuthority<'a> {
+    Session(&'a Context),
+    Extractor {
+        root: &'a Path,
+        read_stamp: Option<&'a ReadStamp>,
+    },
+}
+
+// Only flat, unordered fact lists are safe to compare independent of order.
+// Preserve code, nested Markdown, numbered steps and case-sensitive identifiers.
+fn fact_list(body: &str) -> Option<Vec<&str>> {
+    let mut seen = std::collections::HashSet::new();
+    let mut facts = Vec::new();
+    for line in body.lines().map(str::trim_end).filter(|s| !s.is_empty()) {
+        if !line.starts_with("- ") {
+            return None;
+        }
+        if seen.insert(line) {
+            facts.push(line);
+        }
+    }
+    (!facts.is_empty()).then_some(facts)
+}
+
+fn same_extracted_body(existing: &str, proposed: &str) -> bool {
+    if existing.lines().eq(proposed.lines()) {
+        return true;
+    }
+    let (Some(mut old), Some(mut new)) = (fact_list(existing), fact_list(proposed)) else {
+        return false;
+    };
+    old.sort_unstable();
+    new.sort_unstable();
+    old == new
+}
+
+pub(crate) fn write_for_extractor(
+    root: &Path,
+    project: Option<&str>,
+    mut input: Write,
+    read_stamp: Option<&ReadStamp>,
+) -> Result<WriteResult> {
+    if let Some(facts) = fact_list(&input.note.body) {
+        input.note.body = facts.join("\n");
+    }
+    write_inner(
+        WriteAuthority::Extractor { root, read_stamp },
+        project,
+        input,
+        |_| {},
+    )
+}
+
 pub fn write(ctx: &Context, input: Write) -> Result<WriteResult> {
     write_with_post_close_hook(ctx, input, |_| {})
 }
@@ -110,6 +164,20 @@ pub fn write_with_post_close_hook<F>(
 where
     F: FnOnce(&Path),
 {
+    write_inner(
+        WriteAuthority::Session(ctx),
+        ctx.project.as_deref(),
+        input,
+        post_close_hook,
+    )
+}
+
+fn write_inner(
+    authority: WriteAuthority<'_>,
+    project: Option<&str>,
+    input: Write,
+    post_close_hook: impl FnOnce(&Path),
+) -> Result<WriteResult> {
     if !is_valid_memory_id(&input.id) {
         return Err(CuenibError::invalid_input("invalid memory id"));
     }
@@ -122,27 +190,34 @@ where
         ));
     }
 
-    let root = ensure_root_initialized()?;
-    let dir = match (input.scope, ctx.project.as_deref()) {
+    let session_root;
+    let (root, ctx) = match authority {
+        WriteAuthority::Session(ctx) => {
+            session_root = ensure_root_initialized()?;
+            (session_root.as_path(), Some(ctx))
+        }
+        WriteAuthority::Extractor { root, .. } => (root, None),
+    };
+    let dir = match (input.scope, project) {
         (crate::contracts::Scope::Project, Some(path)) if input.expect_absent => {
             let _ = crate::windows::ensure_dir_chain_safe(
-                &root,
+                root,
                 &["projects"],
                 CuenibError::root_conflict,
             )?;
-            crate::scope::project_dir(&root, path, true)?
+            crate::scope::project_dir(root, path, true)?
         }
         (crate::contracts::Scope::Global, _) if input.expect_absent => {
-            crate::windows::ensure_dir_chain_safe(&root, &["global"], CuenibError::root_conflict)?
+            crate::windows::ensure_dir_chain_safe(root, &["global"], CuenibError::root_conflict)?
         }
-        _ => scope_dir(&root, ctx.project.as_deref(), input.scope)?,
+        _ => scope_dir(root, project, input.scope)?,
     };
     if !input.expect_absent && !dir.exists() {
         return Err(CuenibError::not_found("memory directory not found"));
     }
     let _lock = ScopeLock::acquire(&dir)?;
     if input.scope == crate::contracts::Scope::Project
-        && let Some(path) = ctx.project.as_deref()
+        && let Some(path) = project
     {
         crate::scope::verify_project_dir(&dir, path)?;
     }
@@ -160,64 +235,67 @@ where
         let norm_desc = input.note.description.trim();
         let norm_body = input.note.body.trim_end();
 
-        if let Ok(entries) = fs::read_dir(&dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
-                    continue;
-                };
-                if fname.starts_with('.') || fname.contains(".tx-") || !path.is_file() {
-                    continue;
-                }
-                let Some(stem) = fname.strip_suffix(".md") else {
-                    continue;
-                };
-                if stem != input.id && stem.to_ascii_lowercase() == target_lower {
-                    let rev_hint = if crate::catalog::verify_contained_file(&dir, &path).is_ok()
-                        && let Ok(raw) = fs::read(&path)
-                    {
-                        format!(" (current revision: {})", sha256_hex(&raw))
-                    } else {
-                        String::new()
-                    };
-                    let scope_name = input.scope.as_str();
+        for entry in fs::read_dir(&dir).map_err(directory_scan_error)? {
+            let path = entry.map_err(directory_scan_error)?.path();
+            let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if fname.starts_with('.') || fname.contains(".tx-") || !path.is_file() {
+                continue;
+            }
+            let Some(stem) = fname.strip_suffix(".md") else {
+                continue;
+            };
+            if stem != input.id && stem.to_ascii_lowercase() == target_lower {
+                if ctx.is_none() {
                     return Err(CuenibError::exists(format!(
-                        "memory entry '{stem}' already exists in this scope{rev_hint}. If updating this entry, call memory_read(scope='{scope_name}', id='{stem}') first, then retry memory_write with id='{stem}' and base=<returned revision> (omit expectAbsent). If this is a different topic, choose a distinct note.name and id."
+                        "memory entry '{stem}' already exists in this scope"
                     )));
                 }
-                if crate::catalog::verify_contained_file(&dir, &path).is_ok()
-                    && let Ok(existing_raw) = fs::read(&path)
-                    && let Ok((ex_name, ex_desc, ex_body)) = parse_memory_bytes(&existing_raw)
+                let rev_hint = if crate::catalog::verify_contained_file(&dir, &path).is_ok()
+                    && let Ok(raw) = fs::read(&path)
                 {
-                    if ex_name != stem {
-                        continue;
-                    }
-                    let ex_norm = normalize_name(&ex_name);
-                    let existing_rev = sha256_hex(&existing_raw);
-                    if ex_norm == norm_name
-                        && ex_desc.trim() == norm_desc
-                        && ex_body.trim_end() == norm_body
-                    {
-                        return Ok(WriteResult {
-                            scope: input.scope,
-                            id: stem.to_string(),
-                            previous_revision: None,
-                            revision: existing_rev,
-                            status: "unchanged".to_string(),
-                            warnings: Vec::new(),
-                        });
-                    }
-                    if ex_norm == norm_name {
-                        let scope_name = input.scope.as_str();
-                        if stem.eq_ignore_ascii_case(&input.id) && stem != input.id {
-                            return Err(CuenibError::exists(format!(
-                                "memory entry '{stem}' already exists in this scope (current revision: {existing_rev}). If updating this entry, call memory_read(scope='{scope_name}', id='{stem}') first, then retry memory_write with id='{stem}' and base='{existing_rev}' (omit expectAbsent). If this is a different topic, choose a distinct note.name and id."
-                            )));
-                        }
+                    format!(" (current revision: {})", sha256_hex(&raw))
+                } else {
+                    String::new()
+                };
+                let scope_name = input.scope.as_str();
+                return Err(CuenibError::exists(format!(
+                    "memory entry '{stem}' already exists in this scope{rev_hint}. If updating this entry, call memory_read(scope='{scope_name}', id='{stem}') first, then retry memory_write with id='{stem}' and base=<returned revision> (omit expectAbsent). If this is a different topic, choose a distinct note.name and id."
+                )));
+            }
+            if crate::catalog::verify_contained_file(&dir, &path).is_ok()
+                && let Ok(existing_raw) = fs::read(&path)
+                && let Ok((ex_name, ex_desc, ex_body)) = parse_memory_bytes(&existing_raw)
+            {
+                if ex_name != stem {
+                    continue;
+                }
+                let ex_norm = normalize_name(&ex_name);
+                let existing_rev = sha256_hex(&existing_raw);
+                let identical = ex_norm == norm_name
+                    && ex_desc.trim() == norm_desc
+                    && ex_body.trim_end() == norm_body;
+                if identical || (ctx.is_none() && same_extracted_body(&ex_body, norm_body)) {
+                    return Ok(WriteResult {
+                        scope: input.scope,
+                        id: stem.to_string(),
+                        previous_revision: None,
+                        revision: existing_rev,
+                        status: "unchanged".to_string(),
+                        warnings: Vec::new(),
+                    });
+                }
+                if ex_norm == norm_name {
+                    if ctx.is_none() {
                         return Err(CuenibError::name_conflict(format!(
-                            "an entry with the same normalized name already exists: id='{stem}' (current revision: {existing_rev}). If updating this entry, call memory_read(scope='{scope_name}', id='{stem}') first, then retry memory_write with id='{stem}' and base='{existing_rev}' (omit expectAbsent). If this is a different topic, choose a distinct note.name and id."
+                            "an entry with the same normalized name already exists: id='{stem}'"
                         )));
                     }
+                    let scope_name = input.scope.as_str();
+                    return Err(CuenibError::name_conflict(format!(
+                        "an entry with the same normalized name already exists: id='{stem}' (current revision: {existing_rev}). If updating this entry, call memory_read(scope='{scope_name}', id='{stem}') first, then retry memory_write with id='{stem}' and base='{existing_rev}' (omit expectAbsent). If this is a different topic, choose a distinct note.name and id."
+                    )));
                 }
             }
         }
@@ -230,9 +308,11 @@ where
         })?;
         let actual_rev = sha256_hex(&disk_bytes);
         if actual_rev != expected_rev {
-            return Err(CuenibError::verify_failed(
-                "post-create verification mismatch; please re-read before retrying",
-            ));
+            return Err(CuenibError::verify_failed(if ctx.is_some() {
+                "post-create verification mismatch; please re-read before retrying"
+            } else {
+                "post-create verification mismatch"
+            }));
         }
 
         let mut warnings = Vec::new();
@@ -247,17 +327,19 @@ where
         ) {
             warnings.push(w);
         }
-        let mut session = load_session_state(&root, &ctx.session);
-        let key = read_state_key(ctx.project.as_deref(), input.scope, &input.id, false);
-        session.last_read.insert(
-            key,
-            ReadStamp {
-                revision: actual_rev.clone(),
-                instance,
-            },
-        );
-        session.project = ctx.project.clone();
-        save_session_state(&root, &ctx.session, &session);
+        if let Some(ctx) = ctx {
+            let mut session = load_session_state(root, &ctx.session);
+            let key = read_state_key(project, input.scope, &input.id, false);
+            session.last_read.insert(
+                key,
+                ReadStamp {
+                    revision: actual_rev.clone(),
+                    instance,
+                },
+            );
+            session.project = ctx.project.clone();
+            save_session_state(root, &ctx.session, &session);
+        }
 
         return Ok(WriteResult {
             scope: input.scope,
@@ -272,28 +354,51 @@ where
     // Update mode requires base matching BOTH session last_read and locked disk revision
     let scope_name = input.scope.as_str();
     let Some(base) = input.base.as_deref().filter(|s| !s.is_empty()) else {
+        if ctx.is_none() {
+            return Err(CuenibError::precondition_required(
+                "missing base revision for extractor update",
+            ));
+        }
         return Err(CuenibError::precondition_required(format!(
             "Choose one memory_write mode. To create, set expectAbsent=true and id=note.name, omitting base. To update, call memory_read(scope='{scope_name}', id='{}') in this session, then retry with base=<returned revision>, omitting expectAbsent.",
             input.id
         )));
     };
 
-    let mut session = load_session_state(&root, &ctx.session);
-    let read_key = read_state_key(ctx.project.as_deref(), input.scope, &input.id, false);
-    let stamp = match session.last_read.get(&read_key) {
-        None => {
-            return Err(CuenibError::precondition_required(format!(
-                "must call memory_read(scope='{scope_name}', id='{}') in the current session before updating, then retry memory_write with base=<returned revision>.",
-                input.id
-            )));
-        }
-        Some(stamp) if stamp.revision != base => {
-            return Err(CuenibError::conflict(format!(
-                "base revision does not match the last version read in this session (last read revision: {}). Call memory_read(scope='{scope_name}', id='{}') to confirm the latest content, or retry with base='{}'.",
-                stamp.revision, input.id, stamp.revision
-            )));
-        }
-        Some(stamp) => stamp,
+    let read_key = read_state_key(project, input.scope, &input.id, false);
+    let mut session = ctx.map(|ctx| load_session_state(root, &ctx.session));
+    let stamp = match authority {
+        WriteAuthority::Session(_) => match session
+            .as_ref()
+            .and_then(|state| state.last_read.get(&read_key))
+        {
+            None => {
+                return Err(CuenibError::precondition_required(format!(
+                    "must call memory_read(scope='{scope_name}', id='{}') in the current session before updating, then retry memory_write with base=<returned revision>.",
+                    input.id
+                )));
+            }
+            Some(stamp) if stamp.revision != base => {
+                return Err(CuenibError::conflict(format!(
+                    "base revision does not match the last version read in this session (last read revision: {}). Call memory_read(scope='{scope_name}', id='{}') to confirm the latest content, or retry with base='{}'.",
+                    stamp.revision, input.id, stamp.revision
+                )));
+            }
+            Some(stamp) => stamp,
+        },
+        WriteAuthority::Extractor { read_stamp, .. } => match read_stamp {
+            None => {
+                return Err(CuenibError::precondition_required(
+                    "missing read proof for extractor update",
+                ));
+            }
+            Some(stamp) if stamp.revision != base => {
+                return Err(CuenibError::conflict(
+                    "base revision does not match extractor read proof",
+                ));
+            }
+            Some(stamp) => stamp,
+        },
     };
 
     if !target.exists() {
@@ -311,10 +416,31 @@ where
     let disk_rev = sha256_hex(&original_bytes);
     let instance = guarded.instance()?;
     if disk_rev != base || stamp.instance != instance {
+        if ctx.is_none() {
+            return Err(CuenibError::conflict(
+                "memory entry changed on disk since extractor read",
+            ));
+        }
         return Err(CuenibError::conflict(format!(
             "memory entry changed on disk since last read (current revision: {disk_rev}). Call memory_read(scope='{scope_name}', id='{}'), merge the latest content, then retry memory_write with base='{disk_rev}'.",
             input.id
         )));
+    }
+
+    // Check the guarded instance first, even for an apparent no-op.
+    if ctx.is_none()
+        && !rename
+        && let Ok((_, _, body)) = parse_memory_bytes(&original_bytes)
+        && same_extracted_body(&body, &input.note.body)
+    {
+        return Ok(WriteResult {
+            scope: input.scope,
+            id: input.id,
+            previous_revision: None,
+            revision: disk_rev,
+            status: "unchanged".to_string(),
+            warnings: Vec::new(),
+        });
     }
 
     let target = dir.join(format!("{new_id}.md"));
@@ -328,10 +454,6 @@ where
         post_close_hook,
     )?;
 
-    if rename {
-        session.last_read.remove(&read_key);
-    }
-    let read_key = read_state_key(ctx.project.as_deref(), input.scope, new_id, false);
     let mut warnings = Vec::new();
     if let Some(w) = update_meta_entry(
         &dir,
@@ -348,15 +470,21 @@ where
     ) {
         warnings.push(w);
     }
-    session.last_read.insert(
-        read_key,
-        ReadStamp {
-            revision: new_rev.clone(),
-            instance,
-        },
-    );
-    session.project = ctx.project.clone();
-    save_session_state(&root, &ctx.session, &session);
+    if let (Some(ctx), Some(mut session)) = (ctx, session.take()) {
+        if rename {
+            session.last_read.remove(&read_key);
+        }
+        let key = read_state_key(project, input.scope, new_id, false);
+        session.last_read.insert(
+            key,
+            ReadStamp {
+                revision: new_rev.clone(),
+                instance,
+            },
+        );
+        session.project = ctx.project.clone();
+        save_session_state(root, &ctx.session, &session);
+    }
 
     Ok(WriteResult {
         scope: input.scope,
@@ -366,6 +494,46 @@ where
         status: "updated".to_string(),
         warnings,
     })
+}
+
+fn directory_scan_error(err: std::io::Error) -> CuenibError {
+    CuenibError::io(format!("failed to enumerate memory directory: {err}"))
+}
+
+type TrashMetadata = serde_json::Map<String, serde_json::Value>;
+
+fn load_trash_metadata(dir: &Path, path: &Path) -> Result<TrashMetadata> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(TrashMetadata::new()),
+        Err(err) => {
+            return Err(CuenibError::io(format!(
+                "failed to inspect trash metadata: {err}"
+            )));
+        }
+    }
+    let bytes = crate::windows::read_safe_file(dir, path)?;
+    serde_json::from_slice(&bytes)
+        .map_err(|err| CuenibError::corrupt_file(format!("trash metadata JSON is invalid: {err}")))
+}
+
+fn save_trash_metadata(dir: &Path, path: &Path, meta: &TrashMetadata) -> Result<()> {
+    let bytes = serde_json::to_vec_pretty(meta)
+        .map_err(|err| CuenibError::io(format!("failed to serialize trash metadata: {err}")))?;
+    crate::windows::write_safe_replace(dir, path, &bytes)
+}
+
+fn remove_trash_metadata(dir: &Path, path: &Path, id: &str) -> Option<String> {
+    let result = load_trash_metadata(dir, path).and_then(|mut meta| {
+        if meta.remove(id).is_some() {
+            save_trash_metadata(dir, path, &meta)?;
+        }
+        Ok(())
+    });
+    result.err().map(|err| format!(
+        "META_NOT_SYNCED: memory change was committed; do not retry the operation. Trash metadata was not updated ({}).",
+        err.message
+    ))
 }
 
 fn remove_meta_entry(dir: &Path, id: &str) -> Option<String> {
@@ -392,6 +560,104 @@ fn remove_meta_entry(dir: &Path, id: &str) -> Option<String> {
             err.message
         )),
     }
+}
+
+pub(crate) fn forget_for_extractor(
+    root: &Path,
+    project: Option<&str>,
+    scope: crate::contracts::Scope,
+    id: &str,
+    reason: &str,
+    read_stamp: &ReadStamp,
+) -> Result<Removal> {
+    if !is_valid_memory_id(id) {
+        return Err(CuenibError::invalid_input("invalid memory id"));
+    }
+    let reason = reason.trim();
+    if reason.is_empty() {
+        return Err(CuenibError::invalid_input(
+            "forget reason must be non-empty",
+        ));
+    }
+    let dir = scope_dir(root, project, scope)?;
+    if !dir.exists() {
+        return Err(CuenibError::not_found("memory directory not found"));
+    }
+    let _lock = ScopeLock::acquire(&dir)?;
+    if scope == crate::contracts::Scope::Project
+        && let Some(path) = project
+    {
+        crate::scope::verify_project_dir(&dir, path)?;
+    }
+    recover_orphaned_tx(&dir)?;
+    crate::windows::verify_existing_file_safe(&dir, &dir.join(".meta.json"))?;
+
+    let target = dir.join(format!("{id}.md"));
+    if !target.exists() {
+        return Err(CuenibError::not_found("memory entry not found"));
+    }
+
+    let guarded = open_guarded_delete(&dir, &target)?;
+    let original_bytes = guarded.read_all()?;
+    let disk_rev = sha256_hex(&original_bytes);
+    if disk_rev != read_stamp.revision || read_stamp.instance != guarded.instance()? {
+        return Err(CuenibError::conflict(
+            "memory entry changed on disk since extractor read",
+        ));
+    }
+
+    let trash_dir = dir.join(".trash");
+    if crate::catalog::is_reparse_point(&trash_dir) {
+        return Err(CuenibError::scope_denied("trash directory is a link"));
+    }
+    fs::create_dir_all(&trash_dir)
+        .map_err(|_| CuenibError::io("failed to create scope trash directory"))?;
+    let nonce = random_hex(16)?;
+    let ts = now_epoch_secs();
+    let trash_id = format!("{ts}-{nonce}");
+    let trash_path = trash_dir.join(format!("{trash_id}.md"));
+
+    let meta_path = trash_dir.join(".trash-meta.json");
+    crate::windows::verify_existing_file_safe(&trash_dir, &meta_path)?;
+    let mut meta = load_trash_metadata(&trash_dir, &meta_path)?;
+    exclusive_create_via_move(&trash_dir, &trash_path, &original_bytes)?;
+    if fs::read(&trash_path).ok().as_deref() != Some(&original_bytes) {
+        return Err(CuenibError::verify_failed(
+            "trash copy could not be verified; original preserved",
+        ));
+    }
+    guarded.mark_delete()?;
+    drop(guarded);
+
+    let mut warnings = Vec::new();
+    meta.insert(
+        trash_id.clone(),
+        serde_json::json!({
+            "originalId": id,
+            "reason": reason,
+            "revision": disk_rev,
+            "deletedAtEpochSecs": ts,
+        }),
+    );
+    if let Err(err) = save_trash_metadata(&trash_dir, &meta_path, &meta) {
+        warnings.push(format!(
+            "META_NOT_SYNCED: memory was moved to trash; do not retry the operation. Trash metadata was not updated ({}).",
+            err.message
+        ));
+    }
+    if let Some(w) = remove_meta_entry(&dir, id) {
+        warnings.push(w);
+    }
+
+    Ok(Removal {
+        scope,
+        id: id.to_string(),
+        revision: disk_rev,
+        permanent: false,
+        trash_id: Some(trash_id),
+        status: "trashed".to_string(),
+        warnings,
+    })
 }
 
 pub fn forget(ctx: &Context, input: Forget) -> Result<Removal> {
@@ -465,14 +731,20 @@ pub fn forget(ctx: &Context, input: Forget) -> Result<Removal> {
     }
 
     if input.permanent {
+        let trash_meta_path = target_dir.join(".trash-meta.json");
+        if input.trash {
+            crate::windows::verify_existing_file_safe(&target_dir, &trash_meta_path)?;
+        }
+        // Invalidate in-flight or queued work while the caller holds SessionLock.
+        crate::extractor::turn::rotate_generation_if_present(&root, &ctx.session)?;
+        crate::extractor::queue::purge_stale_generation(&root, &ctx.session);
         guarded.mark_delete()?;
         drop(guarded);
-        let mut warnings = Vec::new();
-        if !input.trash
-            && let Some(w) = remove_meta_entry(&dir, &input.id)
-        {
-            warnings.push(w);
-        }
+        let warning = if input.trash {
+            remove_trash_metadata(&target_dir, &trash_meta_path, &input.id)
+        } else {
+            remove_meta_entry(&dir, &input.id)
+        };
         session.last_read.remove(&read_key);
         save_session_state(&root, &ctx.session, &session);
         return Ok(Removal {
@@ -482,7 +754,7 @@ pub fn forget(ctx: &Context, input: Forget) -> Result<Removal> {
             permanent: true,
             trash_id: None,
             status: "purged".to_string(),
-            warnings,
+            warnings: warning.into_iter().collect(),
         });
     }
 
@@ -505,6 +777,9 @@ pub fn forget(ctx: &Context, input: Forget) -> Result<Removal> {
 
     let meta_path = trash_dir.join(".trash-meta.json");
     crate::windows::verify_existing_file_safe(&trash_dir, &meta_path)?;
+    let mut meta = load_trash_metadata(&trash_dir, &meta_path)?;
+    crate::extractor::turn::rotate_generation_if_present(&root, &ctx.session)?;
+    crate::extractor::queue::purge_stale_generation(&root, &ctx.session);
     // Write verified copy to trash first, then delete the active file on the held handle.
     exclusive_create_via_move(&trash_dir, &trash_path, &original_bytes)?;
     if fs::read(&trash_path).ok().as_deref() != Some(&original_bytes) {
@@ -517,10 +792,6 @@ pub fn forget(ctx: &Context, input: Forget) -> Result<Removal> {
 
     // The original ID is the name in the verified Markdown itself.
     let mut warnings = Vec::new();
-    let mut meta: serde_json::Map<String, serde_json::Value> = fs::read(&meta_path)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
     meta.insert(
         trash_id.clone(),
         serde_json::json!({
@@ -530,15 +801,11 @@ pub fn forget(ctx: &Context, input: Forget) -> Result<Removal> {
             "deletedAtEpochSecs": ts,
         }),
     );
-    match serde_json::to_vec_pretty(&meta)
-        .map_err(|_| CuenibError::io("failed to serialize trash metadata"))
-        .and_then(|bytes| crate::windows::write_safe_replace(&trash_dir, &meta_path, &bytes))
-    {
-        Ok(()) => {}
-        Err(err) => warnings.push(format!(
+    if let Err(err) = save_trash_metadata(&trash_dir, &meta_path, &meta) {
+        warnings.push(format!(
             "META_NOT_SYNCED: memory was moved to trash; do not retry the operation. Trash metadata was not updated ({}).",
             err.message
-        )),
+        ));
     }
 
     if let Some(w) = remove_meta_entry(&dir, &input.id) {
@@ -634,23 +901,23 @@ pub fn restore(ctx: &Context, input: Restore) -> Result<RestoreResult> {
     let active_target = dir.join(format!("{original_id}.md"));
     // Check case-insensitive existence before moving back
     let orig_lower = original_id.to_ascii_lowercase();
-    if let Ok(entries) = fs::read_dir(&dir) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_file()
-                && let Some(stem) = p
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .and_then(|n| n.strip_suffix(".md"))
-                && stem.to_ascii_lowercase() == orig_lower
-            {
-                return Err(CuenibError::exists(format!(
-                    "an active memory with id '{stem}' already exists; trash entry preserved"
-                )));
-            }
+    for entry in fs::read_dir(&dir).map_err(directory_scan_error)? {
+        let p = entry.map_err(directory_scan_error)?.path();
+        if p.is_file()
+            && let Some(stem) = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_suffix(".md"))
+            && stem.to_ascii_lowercase() == orig_lower
+        {
+            return Err(CuenibError::exists(format!(
+                "an active memory with id '{stem}' already exists; trash entry preserved"
+            )));
         }
     }
 
+    let trash_meta_path = trash_dir.join(".trash-meta.json");
+    crate::windows::verify_existing_file_safe(&trash_dir, &trash_meta_path)?;
     exclusive_create_via_move(&dir, &active_target, &bytes)?;
     let (restored_bytes, instance) = read_instance(&active_target).map_err(|_| {
         CuenibError::verify_failed("failed to verify restored memory file; trash entry preserved")
@@ -663,7 +930,9 @@ pub fn restore(ctx: &Context, input: Restore) -> Result<RestoreResult> {
     guarded.mark_delete()?;
     drop(guarded);
 
-    let mut warnings = Vec::new();
+    let mut warnings: Vec<_> = remove_trash_metadata(&trash_dir, &trash_meta_path, &input.id)
+        .into_iter()
+        .collect();
     if let Some(w) = update_meta_entry(
         &dir,
         None,
@@ -699,4 +968,31 @@ pub fn restore(ctx: &Context, input: Restore) -> Result<RestoreResult> {
         },
         warnings,
     })
+}
+
+#[cfg(test)]
+mod extraction_tests {
+    use super::*;
+
+    #[test]
+    fn compare_only_literal_facts_in_flat_lists() {
+        let old = "- A requires X.\r\n- B requires Y.";
+        assert!(same_extracted_body(old, "- B requires Y.\n- A requires X."));
+        for changed in [
+            "- A requires X.\n- B requires y.",
+            "- A requires X.\n- B requires Y unless offline.",
+            "- A requires X.\n- B requires Y.\n- C requires Z.",
+            "- A requires X.",
+        ] {
+            assert!(!same_extracted_body(old, changed));
+        }
+        for structured in [
+            "1. run\n2. run",
+            "- parent\n  - child\n- parent",
+            "```\n- run\n- run\n```",
+            "first\n- run\n- run",
+        ] {
+            assert!(fact_list(structured).is_none());
+        }
+    }
 }

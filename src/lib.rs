@@ -2,6 +2,7 @@ pub mod catalog;
 pub mod contracts;
 pub mod dsh;
 mod dsh_ticket;
+pub mod extractor;
 pub mod hook;
 pub mod host;
 pub mod index;

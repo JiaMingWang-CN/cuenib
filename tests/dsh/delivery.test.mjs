@@ -4,7 +4,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { openHost } from './fixture.mjs';
 
-test('empty project gets one committed reminder, including through run_code', async () => {
+test('first empty catalog preserves directory status, including through run_code', async () => {
   const host = await openHost();
   try {
     const cwd = path.join(host.baseDir, 'project');
@@ -27,17 +27,24 @@ test('empty project gets one committed reminder, including through run_code', as
     const retry = (await step()).messages[1];
     assert.notEqual(retry.id, native.messages[1].id);
     assert.match(retry.content[0].text, /<system-reminder>/);
-    assert.match(retry.content[0].text, /await tools\.memory_list\(\{\}\)/);
-    assert.match(retry.content[0].text, /await tools\.memory_write/);
-    assert.ok(Buffer.byteLength(retry.content[0].text) < 768);
+    for (const catalog of [native.messages[1], retry]) {
+      const text = catalog.content[0].text;
+      assert.equal(
+        text,
+        '<system-reminder>\nCuenib: No saved memories.\n</system-reminder>',
+      );
+      assert.doesNotMatch(text, /Proactively save|"items"|"renderedBytes"|memory_list|memory_write|Core rules:|checklists/);
+      assert.ok(Buffer.byteLength(text) < 256);
+    }
     session.commitUserMessage(retry);
     await new Promise((r) => setTimeout(r, 250));
     assert.equal((await step(2)).messages.length, 1);
     assert.equal((await step()).messages.length, 1);
     host.seedNote(path.join(host.root, 'global'), 'note', '后续摘要', 'PRIVATE_BODY');
     const update = (await step()).messages[1].content[0].text;
-    assert.match(update, /后续摘要/);
-    assert.doesNotMatch(update, /PRIVATE_BODY|memory_write/);
+    assert.match(update, /Cuenib: Use memory_read for details\./);
+    assert.match(update, /\[global\] note — 后续摘要/);
+    assert.doesNotMatch(update, /PRIVATE_BODY|memory_write|Proactively save/);
   } finally {
     await host.close();
   }
@@ -145,7 +152,7 @@ test('only_committed_message_counts', async () => {
     // Verify shared guidance comes from slimmed rules.md without AGY-specific fields/paths
     const listTool = host.tools.get('memory_list');
     assert.equal(typeof listTool?.guidance?.text, 'string');
-    assert.equal(listTool.guidance.text.includes('Cuenib 记忆准则'), true);
+    assert.equal(listTool.guidance.text.includes('Cuenib memory rules'), true);
     assert.equal(listTool.guidance.text.includes('await tools.memory_list({})'), true);
     assert.equal(listTool.guidance.text.includes('_cuenibBinding'), false);
     assert.equal(listTool.guidance.text.includes('~/.gemini/cuenib/'), false);
@@ -199,7 +206,7 @@ test('changes_survive_resume', async () => {
       async () => ({ kind: 'proceed', messages: [userMsg] }),
     );
     assert.equal(s1.messages.length, 2);
-    assert.equal(s1.messages[1].content[0].text.includes('诊断提示'), true);
+    assert.equal(s1.messages[1].content[0].text.includes('Warning: skipped 1 invalid memory file.'), true);
     assert.doesNotMatch(s1.messages[1].content[0].text, /memory_write/);
     assert.equal(s1.messages[1].content[0].text.includes('绝不泄露正文'), false);
     session.commitUserMessage(s1.messages[1]);
@@ -312,7 +319,7 @@ test('changes_survive_resume', async () => {
   }
 });
 
-test('dsh_appends_at_tail_minimal_rules_fallback_and_adaptive_reminders', async () => {
+test('dsh_appends_catalog_at_tail_with_minimal_rules_fallback', async () => {
   const host = await openHost();
   try {
     const cwd = path.join(host.baseDir, 'ws-modes');
@@ -354,13 +361,14 @@ test('dsh_appends_at_tail_minimal_rules_fallback_and_adaptive_reminders', async 
     assert.equal(s1.messages[s1.messages.length - 1].source.kind, 'cuenib-catalog');
     const catText = s1.messages[s1.messages.length - 1].content[0].text;
     assert.match(catText, /^<system-reminder>\n[\s\S]*\n<\/system-reminder>$/);
-    assert.match(catText, /核心准则：/);
-    assert.match(catText, /清单/);
+    assert.match(catText, /Core rules:/);
+    assert.match(catText, /explicitly asks/);
+    assert.doesNotMatch(catText, /Proactively save|checklists/);
     session.commitUserMessage(s1.messages[s1.messages.length - 1]);
     await new Promise((r) => setTimeout(r, 250));
 
-    // Ordinary follow-up turns stay silent until turn 8 interval
-    for (let t = 2; t <= 8; t += 1) {
+    // Legacy proactive reminders are removed across all turns.
+    for (let t = 2; t <= 10; t += 1) {
       const ut = mkUser(`u-${t}`, `查看第 ${t} 个文件`);
       const res = await host.runPreStep({ agent, messages: [ut], step: 1, turn: t }, async () => ({
         kind: 'proceed',
@@ -374,39 +382,22 @@ test('dsh_appends_at_tail_minimal_rules_fallback_and_adaptive_reminders', async 
       kind: 'proceed',
       messages: [u9],
     }));
-    const last9 = s9.messages[s9.messages.length - 1];
-    assert.equal(last9.source?.kind, 'cuenib-reminder');
-    session.commitUserMessage(last9);
+    assert.notEqual(s9.messages[s9.messages.length - 1].source?.kind, 'cuenib-reminder');
 
-    // Signal word triggers immediately on the next turn
     const uSig = mkUser('u-sig', '以后默认统一用 pnpm');
     const sSig = await host.runPreStep({ agent, messages: [uSig], step: 1, turn: 10 }, async () => ({
       kind: 'proceed',
       messages: [uSig],
     }));
-    const lastSig = sSig.messages[sSig.messages.length - 1];
-    assert.equal(lastSig.source?.kind, 'cuenib-reminder');
-    assert.match(lastSig.content[0].text, /memory_list\(\{\}\)/);
-    session.commitUserMessage(lastSig);
+    assert.notEqual(sSig.messages[sSig.messages.length - 1].source?.kind, 'cuenib-reminder');
 
-    // Long loop (step >= 12) triggers at most once per turn
     const sLoop1 = await host.runPreStep(
       { agent, messages: [uSig], step: 12, turn: 10 },
       async () => ({ kind: 'proceed', messages: [uSig] }),
     );
-    const loopMsg = sLoop1.messages[sLoop1.messages.length - 1];
-    assert.equal(loopMsg.source?.kind, 'cuenib-reminder');
-    assert.match(loopMsg.content[0].text, /连续执行多步/);
-    session.commitUserMessage(loopMsg);
+    assert.notEqual(sLoop1.messages[sLoop1.messages.length - 1].source?.kind, 'cuenib-reminder');
 
-    const sLoop2 = await host.runPreStep(
-      { agent, messages: [uSig], step: 13, turn: 10 },
-      async () => ({ kind: 'proceed', messages: [uSig] }),
-    );
-    assert.notEqual(sLoop2.messages[sLoop2.messages.length - 1].source?.kind, 'cuenib-reminder');
-
-    // Read-only memory_list returns a just-in-time hint and resets the interval counter,
-    // without muting the long-loop wrap-up reminder for this turn.
+    // Read-only memory_list returns a just-in-time hint.
     const listRes = await host.call('memory_list', {}, { agent });
     assert.match(String(listRes.hint ?? ''), /memory_write.*expectAbsent/);
     const uAfter = mkUser('u-after', '顺便看一下日志');
@@ -420,13 +411,13 @@ test('dsh_appends_at_tail_minimal_rules_fallback_and_adaptive_reminders', async 
       { agent, messages: [uAfter], step: 12, turn: 11 },
       async () => ({ kind: 'proceed', messages: [uAfter] }),
     );
-    assert.equal(
+    assert.notEqual(
       sLoopAfterRead.messages[sLoopAfterRead.messages.length - 1].source?.kind,
       'cuenib-reminder',
-      'read-only memory_list must not mute long-loop reminder',
+      'legacy long-loop reminder must be removed',
     );
 
-    // Next turn: a mutating memory_write DOES mute the long-loop reminder for that turn.
+    // A successful memory_write still leaves later steps free of write prompts.
     const uWrite = mkUser('u-write', '继续排查');
     await host.runPreStep({ agent, messages: [uWrite], step: 1, turn: 12 }, async () => ({
       kind: 'proceed',
@@ -449,7 +440,7 @@ test('dsh_appends_at_tail_minimal_rules_fallback_and_adaptive_reminders', async 
     assert.notEqual(
       sLoopAfterWrite.messages[sLoopAfterWrite.messages.length - 1].source?.kind,
       'cuenib-reminder',
-      'memory_write should mute long-loop reminder for current turn',
+      'no legacy write prompt may appear after memory_write',
     );
   } finally {
     await host.close();
@@ -535,7 +526,7 @@ test('dsh_blocks_direct_file_writes_to_cuenib_root', async () => {
   }
 });
 
-test('dsh_task_memory_todo_boundaries_signals_suppression_and_edge_cases', async () => {
+test('dsh checklist progress does not inject legacy write prompts', async () => {
   let exchangeCount = 0;
   const host = await openHost({
     exchangeWrapper: async (req, signal, run) => {
@@ -594,7 +585,7 @@ test('dsh_task_memory_todo_boundaries_signals_suppression_and_edge_cases', async
     const sNeg = await runStep([uNeg], 1, 2);
     assert.notEqual(lastKind(sNeg), 'cuenib-reminder');
 
-    // Suppression mutes correction and autonomous reminders for the turn
+    // A suppression phrase and a later step produce no write prompts.
     const uSup = mkUser('u-sup', '禁止记忆，只读分析一下，记住这个参数也别存');
     const sSup = await runStep([uSup], 1, 3);
     assert.notEqual(lastKind(sSup), 'cuenib-reminder');
@@ -603,12 +594,10 @@ test('dsh_task_memory_todo_boundaries_signals_suppression_and_edge_cases', async
     const sSupLoop = await runStep([uSup], 10, 3);
     assert.notEqual(lastKind(sSupLoop), 'cuenib-reminder');
 
-    // Explicit correction triggers once on new input
+    // Legacy correction reminder is removed.
     const uCor = mkUser('u-cor', '以后默认统一用 pnpm');
     const sCor = await runStep([uCor], 1, 4);
-    assert.equal(lastKind(sCor), 'cuenib-reminder');
-    assert.match(lastText(sCor), /偏好变更/);
-    session.commitUserMessage(sCor.messages[sCor.messages.length - 1]);
+    assert.notEqual(lastKind(sCor), 'cuenib-reminder');
 
     // Turn 5: stage at step 9 (callIndex 8), NOT at step 8 (callIndex 7); no extra bridge calls mid-turn
     const u5 = mkUser('u5', '执行两项任务');
@@ -634,8 +623,7 @@ test('dsh_task_memory_todo_boundaries_signals_suppression_and_edge_cases', async
     emitTodo(todosMid, { token: tokDup });
     emitTodo(todosMid, { token: tokDup });
     const stage6 = await runStep([u6], 9, 6);
-    assert.equal(lastKind(stage6), 'cuenib-reminder');
-    assert.match(lastText(stage6), /下次易重犯/);
+    assert.notEqual(lastKind(stage6), 'cuenib-reminder');
 
     // Wrapup at step 18 (callIndex 17, distance 9 < 10) is skipped and discarded
     emitTodo(todosDone);
@@ -652,14 +640,13 @@ test('dsh_task_memory_todo_boundaries_signals_suppression_and_edge_cases', async
     emitTodo(bInit);
     emitTodo(bDone);
     const wrap6 = await runStep([u6], 19, 6);
-    assert.equal(lastKind(wrap6), 'cuenib-reminder');
-    assert.match(lastText(wrap6), /全部完成/);
-    // After wrapup, rebuilding checklist never re-opens autonomous reminders in turn 6
+    assert.notEqual(lastKind(wrap6), 'cuenib-reminder');
+    // A replacement checklist also leaves the catalog output unchanged.
     emitTodo(todosInit);
     emitTodo(todosMid);
     assert.notEqual(lastKind(await runStep([u6], 35, 6)), 'cuenib-reminder');
 
-    // Turn 7: mutation cooldown skips 5 calls after write, allows new change on 6th call
+    // Checklist completion after an explicit write produces no write prompt.
     const u7 = mkUser('u7', '维护记忆并继续');
     await runStep([u7], 1, 7);
     await runStep([u7], 8, 7); // activeCallIndex = 7
@@ -688,8 +675,7 @@ test('dsh_task_memory_todo_boundaries_signals_suppression_and_edge_cases', async
     emitTodo(bInit);
     emitTodo(bDone);
     const afterCd = await runStep([u7], 14, 7);
-    assert.equal(lastKind(afterCd), 'cuenib-reminder');
-    assert.match(lastText(afterCd), /全部完成/);
+    assert.notEqual(lastKind(afterCd), 'cuenib-reminder');
 
     // Turn 8: same-ID rename + complete simultaneously only rebuilds baseline; all-completed skips stall fallback
     const u8 = mkUser('u8', '改名并完成');
@@ -715,7 +701,7 @@ test('dsh_task_memory_todo_boundaries_signals_suppression_and_edge_cases', async
     );
     assert.notEqual(lastKind(subStep), 'cuenib-reminder');
 
-    // Workspace switch clears pending candidate immediately
+    // Verify a workspace switch after checklist progress.
     emitTodo(todosInit);
     emitTodo(todosMid);
     const ws2 = path.join(host.baseDir, 'ws-task-dsh-2');
@@ -725,7 +711,7 @@ test('dsh_task_memory_todo_boundaries_signals_suppression_and_edge_cases', async
     assert.equal(lastKind(swRes), 'cuenib-catalog');
     assert.doesNotMatch(lastText(swRes), /下次易重犯/);
 
-    // Abort clears pending candidate
+    // An aborted step produces no write prompt.
     emitTodo(todosInit);
     emitTodo(todosMid);
     const ac = new AbortController();
@@ -737,7 +723,7 @@ test('dsh_task_memory_todo_boundaries_signals_suppression_and_edge_cases', async
   }
 });
 
-test('dsh_clause_scoped_suppression_blocks_negated_saves_without_blocking_corrections', async () => {
+test('dsh correction and no-save requests do not inject write prompts', async () => {
   const host = await openHost();
   try {
     const cwd = path.join(host.baseDir, 'ws-cs-dsh');
@@ -808,13 +794,11 @@ test('dsh_clause_scoped_suppression_blocks_negated_saves_without_blocking_correc
     ];
     for (const [i, text] of rules.entries()) {
       const result = await runStep([mkUser(`rule-${i}`, text)], 1, 7 + i);
-      assert.equal(lastKind(result), 'cuenib-reminder', text);
-      assert.match(lastText(result), /偏好变更/);
+      assert.notEqual(lastKind(result), 'cuenib-reminder', text);
     }
     const uPos = mkUser('u-pos', '记住以后不要用 npm，统一用 pnpm');
     const sPos = await runStep([uPos], 1, 10);
-    assert.equal(lastKind(sPos), 'cuenib-reminder');
-    assert.match(lastText(sPos), /偏好变更/);
+    assert.notEqual(lastKind(sPos), 'cuenib-reminder');
     assert.notEqual(lastKind(await runStep([uPos], 2, 10)), 'cuenib-reminder');
 
     const uOrd = mkUser('u-ord', '这次必须通过测试');
@@ -824,7 +808,7 @@ test('dsh_clause_scoped_suppression_blocks_negated_saves_without_blocking_correc
   }
 });
 
-test('dsh_lost_reminder_confirm_abort_reject_and_late_catalog_confirm', async () => {
+test('dsh catalog survives lost confirmation and rejects stale delivery', async () => {
   let exchangeCount = 0;
   let delayConfirm = null;
   let failNextConfirm = false;
@@ -875,7 +859,7 @@ test('dsh_lost_reminder_confirm_abort_reject_and_late_catalog_confirm', async ()
       { content: '任务二', status: 'completed' },
     ];
 
-    // Session A: lost reminder confirmation must NOT block later turns or spawn extra mid-turn bridge calls
+    // Session A: a lost catalog confirmation must not block later turns or add bridge calls.
     const sessA = host.createSession('sess-a-lost', cwd);
     const agentA = { id: sessA.id, session: sessA };
     let nextCallsA = 0;
@@ -889,21 +873,18 @@ test('dsh_lost_reminder_confirm_abort_reject_and_late_catalog_confirm', async ()
     sessA.commitUserMessage(a1.messages[a1.messages.length - 1]);
     await new Promise((r) => setTimeout(r, 250));
     const aCor = await stepA([mkUser('a2', '以后默认统一用 pnpm')], 1, 2);
-    assert.equal(lastKind(aCor), 'cuenib-reminder');
-    assert.match(lastText(aCor), /偏好变更/);
-    // Intentionally do NOT commit aCor!
+    assert.notEqual(lastKind(aCor), 'cuenib-reminder');
     const a3User = mkUser('a3', '执行两项任务');
     await stepA([a3User], 1, 3);
     const exBeforeA = exchangeCount;
     emitTodo(agentA, sInit);
     emitTodo(agentA, sMid);
     const aStage = await stepA([a3User], 9, 3);
-    assert.equal(exchangeCount, exBeforeA, 'lost reminder confirm must not trigger extra mid-turn bridge calls');
-    assert.equal(lastKind(aStage), 'cuenib-reminder', 'session A stage reminder must still fire on turn 3');
-    assert.match(lastText(aStage), /下次易重犯/);
+    assert.equal(exchangeCount, exBeforeA, 'mid-turn steps must not trigger extra bridge calls');
+    assert.notEqual(lastKind(aStage), 'cuenib-reminder');
     assert.equal(nextCallsA, 4, 'next() must be called exactly once per pre-step');
 
-    // Session B: abort on step 9 discards pending stage candidate; step 10 must NOT emit stale candidate
+    // Session B: abort step 9 after checklist progress, then check the next step.
     const sessB = host.createSession('sess-b-abort', cwd);
     const agentB = { id: sessB.id, session: sessB };
     const stepB = (messages, step, turn, signal = new AbortController().signal, decisionKind = 'proceed') =>
@@ -922,14 +903,13 @@ test('dsh_lost_reminder_confirm_abort_reject_and_late_catalog_confirm', async ()
     abortAc.abort();
     await stepB([b2User], 9, 2, abortAc.signal);
     const b10 = await stepB([b2User], 10, 2);
-    assert.notEqual(lastKind(b10), 'cuenib-reminder', 'aborted step 9 must discard stale stage candidate before step 10');
+    assert.notEqual(lastKind(b10), 'cuenib-reminder', 'no legacy write prompt may appear after an aborted step');
     // New progress later in same turn still fires within original budget
     emitTodo(agentB, sDone);
     const bWrap = await stepB([b2User], 11, 2);
-    assert.equal(lastKind(bWrap), 'cuenib-reminder');
-    assert.match(lastText(bWrap), /全部完成/);
+    assert.notEqual(lastKind(bWrap), 'cuenib-reminder');
 
-    // Reject also discards pending candidate without resetting used budget
+    // A rejected step also leaves the subsequent step free of write prompts.
     const b3User = mkUser('b3', '拒绝测试');
     await stepB([b3User], 1, 3);
     emitTodo(agentB, sInit);
@@ -982,7 +962,7 @@ test('dsh_partial_correction_preserves_other_conventions_and_rules_stay_isolated
     const guidanceText = host.tools.get('memory_list').guidance.text;
     assert.equal(guidanceText.includes('_cuenibBinding'), false);
     assert.equal(guidanceText.includes('~/.gemini/cuenib/'), false);
-    assert.equal(guidanceText.includes('适用范围'), true);
+    assert.equal(guidanceText.includes('State the scope in the summary'), true);
 
     // Seed two lasting conventions: pnpm + Biome + Vitest
     const c1 = await host.call(

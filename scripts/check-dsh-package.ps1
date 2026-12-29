@@ -34,6 +34,7 @@ $requiredRel = @(
   "bridge.mjs",
   "scope.mjs",
   "delivery.mjs",
+  "extractor.mjs",
   "rules.md",
   "locale/zh-CN.json",
   "locale/en-US.json",
@@ -68,7 +69,7 @@ try {
     Assert-FilePresent -Path $licenseSource -Label "license"
     New-Item -ItemType Directory -Force -Path (Join-Path $stageDir "bin"), (Join-Path $stageDir "locale") | Out-Null
 
-    foreach ($f in @("package.json", "cordis.patch.yml", "index.mjs", "bridge.mjs", "scope.mjs", "delivery.mjs", "rules.md")) {
+    foreach ($f in @("package.json", "cordis.patch.yml", "index.mjs", "bridge.mjs", "scope.mjs", "delivery.mjs", "extractor.mjs", "rules.md")) {
       $src = Join-Path $dshSrc $f
       Assert-FilePresent -Path $src -Label $f
       Copy-Item -LiteralPath $src -Destination (Join-Path $stageDir $f) -Force
@@ -222,6 +223,22 @@ const userMsg = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'hi' }
 const stepRes = await preStep({ agent, messages: [userMsg], step: 1, signal: new AbortController().signal }, async () => ({ kind: 'proceed', messages: [userMsg] }));
 assert.equal(stepRes.messages.length, 2);
 assert.equal(stepRes.messages[1].content[0].text.includes('烟测项'), true);
+
+// Verify config.json read interception and clean env isolation
+const preExec = listeners.get('tools/pre-execute')[0];
+const cfgRead = await preExec(
+  { name: 'read_file', token: Symbol('r1'), agent, arguments: { path: path.join(homeDir, '.cuenib', 'config.json') } },
+  async () => ({ kind: 'allow' }),
+);
+assert.equal(cfgRead.kind, 'deny');
+const mdRead = await preExec(
+  { name: 'read_file', token: Symbol('r2'), agent, arguments: { path: path.join(homeDir, '.cuenib', 'global', 'ok.md') } },
+  async () => ({ kind: 'allow' }),
+);
+assert.equal(mdRead.kind, 'allow');
+
+const bridgeMod = await import(pathToFileURL(path.join(bundleDir, 'bridge.mjs')).href);
+assert.equal(bridgeMod.buildCleanEnv({ USERPROFILE: homeDir, DEEPSEEK_API_KEY: 'secret' }).DEEPSEEK_API_KEY, undefined);
 
 for (const c of cleanups) c();
 console.log('PASS: DSH bundle extracted smoke test succeeded.');

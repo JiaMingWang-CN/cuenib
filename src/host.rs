@@ -41,23 +41,28 @@ pub(crate) fn runtime_dir(root: &Path) -> PathBuf {
 
 /// Locks this process to the DSH host identity (`runtime/dsh/`).
 /// Must be called before any storage I/O and cannot be changed once set.
-pub(crate) fn lock_dsh_host() -> Result<()> {
+pub(crate) fn lock_host(kind: HostKind) -> Result<()> {
     match HOST_KIND.get() {
-        Some(HostKind::Dsh) => Ok(()),
-        Some(HostKind::Agy) => Err(CuenibError::root_conflict(
-            "process host is already locked to AGY",
-        )),
+        Some(existing) if *existing == kind => Ok(()),
+        Some(existing) => Err(CuenibError::root_conflict(format!(
+            "process host is already locked to {:?}",
+            existing
+        ))),
         None => {
-            let _ = HOST_KIND.set(HostKind::Dsh);
-            if current_host() == HostKind::Dsh {
+            let _ = HOST_KIND.set(kind);
+            if current_host() == kind {
                 Ok(())
             } else {
                 Err(CuenibError::root_conflict(
-                    "failed to lock process host to DSH",
+                    "failed to lock process host identity",
                 ))
             }
         }
     }
+}
+
+pub(crate) fn lock_dsh_host() -> Result<()> {
+    lock_host(HostKind::Dsh)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -67,6 +72,8 @@ pub struct BindingRecord {
     pub tool_name: String,
     pub project: Option<String>,
     pub args_hash: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub eager_summary: bool,
     pub expires_at_epoch_secs: u64,
 }
 
@@ -384,6 +391,16 @@ pub fn issue_binding(
     project: Option<&str>,
     args: &Value,
 ) -> Result<String> {
+    issue_call_binding(session_id, tool_name, project, args, false)
+}
+
+pub(crate) fn issue_call_binding(
+    session_id: &str,
+    tool_name: &str,
+    project: Option<&str>,
+    args: &Value,
+    direct: bool,
+) -> Result<String> {
     let root = ensure_root_initialized()?;
     let bindings_dir = crate::windows::ensure_dir_chain_safe(
         &root,
@@ -396,11 +413,17 @@ pub fn issue_binding(
     let normalized_tool = normalize_tool_name(tool_name)
         .ok_or_else(|| CuenibError::invalid_input("unsupported cuenib tool name"))?;
     let token = random_hex(32)?;
+    let eager_summary = direct
+        && matches!(
+            normalized_tool,
+            "memory_list" | "memory_read" | "memory_write"
+        );
     let record = BindingRecord {
         session_id: session_id.to_string(),
         tool_name: normalized_tool.to_string(),
         project: project.map(ToOwned::to_owned),
-        args_hash: canonical_args_hash(args),
+        eager_summary,
+        args_hash: canonical_args_hash(&business_args(args, eager_summary)),
         expires_at_epoch_secs: now_epoch_secs().saturating_add(BINDING_TTL_SECS),
     };
     let data = serde_json::to_vec(&record)
@@ -454,6 +477,10 @@ fn cleanup_expired_bindings(dir: &Path) {
 /// }
 /// ```
 pub fn bind(input: &Value) -> Result<Context> {
+    bind_call(input).map(|(ctx, _)| ctx)
+}
+
+pub(crate) fn bind_call(input: &Value) -> Result<(Context, Value)> {
     let session_id = input
         .get("_meta")
         .and_then(|m| m.get(CONVERSATION_META_KEY))
@@ -525,17 +552,21 @@ pub fn bind(input: &Value) -> Result<Context> {
             "binding token does not match this tool",
         ));
     }
-    let actual_hash = canonical_args_hash(arguments);
+    let clean_args = business_args(arguments, record.eager_summary);
+    let actual_hash = canonical_args_hash(&clean_args);
     if record.args_hash != actual_hash {
         return Err(CuenibError::untrusted(
             "binding token does not match tool arguments",
         ));
     }
 
-    Ok(Context {
-        session: session_id.to_string(),
-        project: record.project,
-    })
+    Ok((
+        Context {
+            session: session_id.to_string(),
+            project: record.project,
+        },
+        clean_args,
+    ))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -544,102 +575,8 @@ pub struct ReadStamp {
     pub instance: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum PendingTaskCandidate {
-    Stage,
-    Wrapup,
-}
-
 fn is_false(b: &bool) -> bool {
     !*b
-}
-
-fn is_zero_u32(v: &u32) -> bool {
-    *v == 0
-}
-
-fn is_zero_u8(v: &u8) -> bool {
-    *v == 0
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TaskReminderState {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub checklist_fingerprint: Option<String>,
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
-    pub checklist_total: u32,
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
-    pub checklist_max_done: u32,
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
-    pub checklist_last_done: u32,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub checklist_all_completed: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pending_candidate: Option<PendingTaskCandidate>,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub stage_or_fallback_reminded: bool,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub wrapup_reminded: bool,
-    #[serde(default, skip_serializing_if = "is_zero_u8")]
-    pub auto_reminder_count: u8,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_auto_call_index: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_progress_inv: Option<u64>,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub progress_anchor_pending: bool,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub mutation_cooldown_pending: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mutation_cooldown_until_inv: Option<u64>,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub turn_suppressed: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_step_idx: Option<u64>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub seen_tool_call_ids: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_user_input_hash: Option<String>,
-}
-
-impl TaskReminderState {
-    fn is_default(&self) -> bool {
-        *self == Self::default()
-    }
-
-    pub fn reset_turn(&mut self) {
-        let last_user_input_hash = self.last_user_input_hash.take();
-        *self = Self {
-            last_user_input_hash,
-            ..Self::default()
-        };
-    }
-
-    pub fn has_checklist(&self) -> bool {
-        self.checklist_fingerprint.is_some()
-    }
-
-    pub fn clear_checklist(&mut self) -> bool {
-        let changed = self.checklist_fingerprint.is_some()
-            || self.checklist_total != 0
-            || self.checklist_max_done != 0
-            || self.checklist_last_done != 0
-            || self.checklist_all_completed
-            || self.pending_candidate.is_some()
-            || self.progress_anchor_pending
-            || self.last_progress_inv.is_some();
-        self.checklist_fingerprint = None;
-        self.checklist_total = 0;
-        self.checklist_max_done = 0;
-        self.checklist_last_done = 0;
-        self.checklist_all_completed = false;
-        self.pending_candidate = None;
-        self.progress_anchor_pending = false;
-        self.last_progress_inv = None;
-        changed
-    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -669,62 +606,41 @@ pub struct SessionState {
     pub pending_project: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivered_message_id: Option<String>,
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
-    pub turns_since_reminder: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_reminded_steps: Option<u64>,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub long_loop_reminded: bool,
-    #[serde(default, skip_serializing_if = "TaskReminderState::is_default")]
-    pub task: TaskReminderState,
+    pub extractor: Option<crate::extractor::turn::AgyCollectorState>,
 }
 
-/// Resets reminder counters while the caller already holds `SessionLock`
-/// for `session_id`.
-pub(crate) fn record_tool_activity_locked(root: &Path, session_id: &str, is_mutation: bool) {
+/// Records an explicit `memory_write` result on the active AGY turn without
+/// discarding the rest of the turn's troubleshooting context.
+pub(crate) fn record_explicit_write_locked(
+    root: &Path,
+    session_id: &str,
+    scope: crate::contracts::Scope,
+    id: &str,
+    revision: &str,
+) {
     let mut state = load_session_state(root, session_id);
-    let mut changed = false;
-    if state.turns_since_reminder != 0 {
-        state.turns_since_reminder = 0;
-        changed = true;
-    }
-    if is_mutation {
-        if !state.long_loop_reminded {
-            state.long_loop_reminded = true;
-            changed = true;
-        }
-        if !state.task.mutation_cooldown_pending {
-            state.task.mutation_cooldown_pending = true;
-            changed = true;
-        }
-        if state.task.mutation_cooldown_until_inv.is_some() {
-            state.task.mutation_cooldown_until_inv = None;
-            changed = true;
-        }
-        if state.task.pending_candidate.is_some() {
-            state.task.pending_candidate = None;
-            changed = true;
-        }
-    }
-    if !changed {
+    let Some(ext) = state.extractor.as_mut() else {
+        return;
+    };
+    let Some(active) = ext.active_turn.as_mut() else {
+        return;
+    };
+    if active
+        .explicit_writes
+        .iter()
+        .any(|w| w.scope == scope && w.id == id && w.revision == revision)
+    {
         return;
     }
+    active
+        .explicit_writes
+        .push(crate::extractor::turn::ExplicitWriteRef {
+            scope,
+            id: id.to_string(),
+            revision: revision.to_string(),
+        });
     save_session_state(root, session_id, &state);
-}
-
-/// Resets reminder counters after a successful Cuenib memory tool call.
-/// Only mutating operations suppress the legacy long-loop wrap-up reminder for
-/// the current turn and start the 5-call cooldown for checklist-triggered
-/// reminders so a read-only `memory_list` dedup check at turn start does not
-/// silence end-of-loop or stage reminders.
-pub fn record_tool_activity(session_id: &str, is_mutation: bool) {
-    let Ok(root) = ensure_root_initialized() else {
-        return;
-    };
-    let Ok(_lock) = crate::windows::SessionLock::acquire(&root, session_id) else {
-        return;
-    };
-    record_tool_activity_locked(&root, session_id, is_mutation);
 }
 
 pub fn session_state_path(root: &Path, session_id: &str) -> PathBuf {
@@ -767,6 +683,19 @@ pub(crate) fn try_save_session_state(root: &Path, session_id: &str, state: &Sess
 
 pub fn save_session_state(root: &Path, session_id: &str, state: &SessionState) {
     let _ = try_save_session_state(root, session_id, state);
+}
+
+// AGY may drop or rewrite the display summary between PreToolUse and MCP.
+// Only a direct call can opt in; wrapped Arguments and nested fields are business data.
+fn business_args(args: &Value, eager_summary: bool) -> Value {
+    let mut clean = strip_internal_fields(args);
+    if eager_summary
+        && let Some(map) = clean.as_object_mut()
+        && map.get("toolSummary").is_some_and(Value::is_string)
+    {
+        map.remove("toolSummary");
+    }
+    clean
 }
 
 pub fn strip_internal_fields(args: &Value) -> Value {

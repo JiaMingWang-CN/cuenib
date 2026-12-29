@@ -14,8 +14,8 @@
 | Rust | `rustc 1.100.1 (20ddd0171 2026-11-25)` / `cargo 1.100.1` |
 | Node.js | `v26.13.0` |
 | PowerShell | `7.6.11` |
-| AGY CLI | `C:\Users\wjm\AppData\Local\agy\bin\agy.exe` |
-| DSH CLI | `C:\Users\wjm\AppData\Local\Programs\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd` |
+| AGY CLI | `%USERPROFILE%\AppData\Local\agy\bin\agy.exe` |
+| DSH CLI | `%USERPROFILE%\AppData\Local\Programs\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd` |
 | 包名 / 版本 | `cuenib v0.3.2`（未升版，未推送/打标签/发布） |
 
 ## 2. 隔离边界

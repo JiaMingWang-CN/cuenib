@@ -124,6 +124,63 @@ try {
     $incBytes += $r.Bytes
   }
 
+  # 5. Stop hook benchmarks (disabled, enabled noop, long history 1 MiB)
+  $trShort = Join-Path $tempBase "tr-short.jsonl"
+  $trLong = Join-Path $tempBase "tr-long.jsonl"
+  Set-Content -LiteralPath $trShort -Value '{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<USER_REQUEST>\nhi\n</USER_REQUEST>"}' -Encoding utf8NoBOM
+  $filler = ('{"step_index":0,"source":"MODEL","type":"PLANNER_RESPONSE","content":"' + ('x' * 200) + '"}' + "`n")
+  $sb = [System.Text.StringBuilder]::new(1100000)
+  for ($k = 0; $k -lt 4000; $k++) { [void]$sb.Append($filler) }
+  [void]$sb.Append('{"step_index":4000,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<USER_REQUEST>\nhi\n</USER_REQUEST>"}' + "`n")
+  Set-Content -LiteralPath $trLong -Value $sb.ToString() -Encoding utf8NoBOM
+
+  $stopDisabledMs = @()
+  for ($i = 0; $i -lt $Iterations; $i++) {
+    $p = @{ hookEventName = "Stop"; conversationId = "stop-dis-$i"; workspacePaths = @($wsDir); transcriptPath = $trShort; terminationReason = "NO_TOOL_CALL" } | ConvertTo-Json -Compress
+    $r = Invoke-HookOnce -Exe $exe -HomeDir $homeDir -WorkDir $wsDir -Payload $p
+    $stopDisabledMs += $r.Ms
+  }
+
+  # Enable pointing to an unused local loopback port (noop because below intervalTurns and no correction)
+  Set-Content -LiteralPath (Join-Path $homeDir ".cuenib\config.json") -Value '{"extractor":{"enabled":true,"provider":"openai-chat","modelName":"bench","apiKey":"fake","url":"http://127.0.0.1:9","intervalTurns":64}}' -Encoding utf8NoBOM
+
+  $stopNoopMs = @()
+  $stopLongMs = @()
+  for ($i = 0; $i -lt $Iterations; $i++) {
+    $pPre = @{ hookEventName = "PreInvocation"; conversationId = "stop-noop-$i"; workspacePaths = @($wsDir); transcriptPath = $trShort; invocationNum = 0; initialNumSteps = 0; lastUserInput = "hi" } | ConvertTo-Json -Compress
+    $null = Invoke-HookOnce -Exe $exe -HomeDir $homeDir -WorkDir $wsDir -Payload $pPre
+    $pStop = @{ hookEventName = "Stop"; conversationId = "stop-noop-$i"; workspacePaths = @($wsDir); transcriptPath = $trShort; terminationReason = "NO_TOOL_CALL" } | ConvertTo-Json -Compress
+    $stopNoopMs += (Invoke-HookOnce -Exe $exe -HomeDir $homeDir -WorkDir $wsDir -Payload $pStop).Ms
+
+    $pPreL = @{ hookEventName = "PreInvocation"; conversationId = "stop-long-$i"; workspacePaths = @($wsDir); transcriptPath = $trLong; invocationNum = 0; initialNumSteps = 4000; lastUserInput = "hi" } | ConvertTo-Json -Compress
+    $null = Invoke-HookOnce -Exe $exe -HomeDir $homeDir -WorkDir $wsDir -Payload $pPreL
+    $pStopL = @{ hookEventName = "Stop"; conversationId = "stop-long-$i"; workspacePaths = @($wsDir); transcriptPath = $trLong; terminationReason = "NO_TOOL_CALL" } | ConvertTo-Json -Compress
+    $stopLongMs += (Invoke-HookOnce -Exe $exe -HomeDir $homeDir -WorkDir $wsDir -Payload $pStopL).Ms
+  }
+
+  # 6. PostToolUse (disabled/enabled) and Stop enqueue benchmarks
+  $postDisabledMs = @()
+  $postEnabledMs = @()
+  $stopEnqueueMs = @()
+  $env:CUENIB_EXTRACTOR_IDLE_MS = "50"
+  for ($i = 0; $i -lt $Iterations; $i++) {
+    $pPost = @{ hookEventName = "PostToolUse"; conversationId = "pt-$i"; stepIdx = 2; toolCall = @{ id = "c1"; name = "run_command"; args = @{ CommandLine = "echo ok" } }; toolResult = "ok"; isError = $false } | ConvertTo-Json -Compress
+    $postEnabledMs += (Invoke-HookOnce -Exe $exe -HomeDir $homeDir -WorkDir $wsDir -Payload $pPost).Ms
+
+    $trEnq = Join-Path $tempBase "tr-enq-$i.jsonl"
+    Set-Content -LiteralPath $trEnq -Value '{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<USER_REQUEST>\nhi\n</USER_REQUEST>"}' -Encoding utf8NoBOM
+    $p0 = @{ hookEventName = "PreInvocation"; conversationId = "enq-$i"; workspacePaths = @($wsDir); transcriptPath = $trEnq; invocationNum = 0; lastUserInput = "hi" } | ConvertTo-Json -Compress
+    $null = Invoke-HookOnce -Exe $exe -HomeDir $homeDir -WorkDir $wsDir -Payload $p0
+    Add-Content -LiteralPath $trEnq -Value '{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"hello"}' -Encoding utf8NoBOM
+    $pStopE = @{ hookEventName = "Stop"; conversationId = "enq-$i"; workspacePaths = @($wsDir); transcriptPath = $trEnq; terminationReason = "NO_TOOL_CALL" } | ConvertTo-Json -Compress
+    $stopEnqueueMs += (Invoke-HookOnce -Exe $exe -HomeDir $homeDir -WorkDir $wsDir -Payload $pStopE).Ms
+  }
+  Remove-Item -LiteralPath (Join-Path $homeDir ".cuenib\config.json") -Force -ErrorAction SilentlyContinue
+  for ($i = 0; $i -lt $Iterations; $i++) {
+    $pPost = @{ hookEventName = "PostToolUse"; conversationId = "ptd-$i"; stepIdx = 2; toolCall = @{ id = "c1"; name = "run_command"; args = @{ CommandLine = "echo ok" } }; toolResult = "ok"; isError = $false } | ConvertTo-Json -Compress
+    $postDisabledMs += (Invoke-HookOnce -Exe $exe -HomeDir $homeDir -WorkDir $wsDir -Payload $pPost).Ms
+  }
+
   $exeInfo = Get-Item -LiteralPath $exe
   $os = [System.Environment]::OSVersion.VersionString
   $cpu = (Get-CimInstance Win32_Processor | Select-Object -First 1 -ExpandProperty Name).Trim()
@@ -135,11 +192,17 @@ try {
   Write-Host "Rust: $rustc"
   Write-Host "Binary: $($exeInfo.Length) bytes"
   Write-Host ""
-  Write-Host ("{0,-22} {1,10} {2,10} {3,14}" -f "Category", "P50 (ms)", "P95 (ms)", "Avg UTF-8 B")
-  Write-Host ("{0,-22} {1,10} {2,10} {3,14}" -f "cold-start (inv=0)", (Get-Percentile $coldMs 50), (Get-Percentile $coldMs 95), [Math]::Round(($coldBytes | Measure-Object -Average).Average, 1))
-  Write-Host ("{0,-22} {1,10} {2,10} {3,14}" -f "unchanged (inv=0)", (Get-Percentile $unch0Ms 50), (Get-Percentile $unch0Ms 95), [Math]::Round(($unch0Bytes | Measure-Object -Average).Average, 1))
-  Write-Host ("{0,-22} {1,10} {2,10} {3,14}" -f "unchanged (inv=1)", (Get-Percentile $unch1Ms 50), (Get-Percentile $unch1Ms 95), [Math]::Round(($unch1Bytes | Measure-Object -Average).Average, 1))
-  Write-Host ("{0,-22} {1,10} {2,10} {3,14}" -f "incremental (inv=0)", (Get-Percentile $incMs 50), (Get-Percentile $incMs 95), [Math]::Round(($incBytes | Measure-Object -Average).Average, 1))
+  Write-Host ("{0,-24} {1,10} {2,10} {3,14}" -f "Category", "P50 (ms)", "P95 (ms)", "Avg UTF-8 B")
+  Write-Host ("{0,-24} {1,10} {2,10} {3,14}" -f "cold-start (inv=0)", (Get-Percentile $coldMs 50), (Get-Percentile $coldMs 95), [Math]::Round(($coldBytes | Measure-Object -Average).Average, 1))
+  Write-Host ("{0,-24} {1,10} {2,10} {3,14}" -f "unchanged (inv=0)", (Get-Percentile $unch0Ms 50), (Get-Percentile $unch0Ms 95), [Math]::Round(($unch0Bytes | Measure-Object -Average).Average, 1))
+  Write-Host ("{0,-24} {1,10} {2,10} {3,14}" -f "unchanged (inv=1)", (Get-Percentile $unch1Ms 50), (Get-Percentile $unch1Ms 95), [Math]::Round(($unch1Bytes | Measure-Object -Average).Average, 1))
+  Write-Host ("{0,-24} {1,10} {2,10} {3,14}" -f "incremental (inv=0)", (Get-Percentile $incMs 50), (Get-Percentile $incMs 95), [Math]::Round(($incBytes | Measure-Object -Average).Average, 1))
+  Write-Host ("{0,-24} {1,10} {2,10} {3,14}" -f "stop-disabled", (Get-Percentile $stopDisabledMs 50), (Get-Percentile $stopDisabledMs 95), 2)
+  Write-Host ("{0,-24} {1,10} {2,10} {3,14}" -f "stop-enabled-noop", (Get-Percentile $stopNoopMs 50), (Get-Percentile $stopNoopMs 95), 2)
+  Write-Host ("{0,-24} {1,10} {2,10} {3,14}" -f "stop-long-history-1mb", (Get-Percentile $stopLongMs 50), (Get-Percentile $stopLongMs 95), 2)
+  Write-Host ("{0,-24} {1,10} {2,10} {3,14}" -f "post-tool-disabled", (Get-Percentile $postDisabledMs 50), (Get-Percentile $postDisabledMs 95), 2)
+  Write-Host ("{0,-24} {1,10} {2,10} {3,14}" -f "post-tool-enabled", (Get-Percentile $postEnabledMs 50), (Get-Percentile $postEnabledMs 95), 2)
+  Write-Host ("{0,-24} {1,10} {2,10} {3,14}" -f "stop-enabled-enqueue", (Get-Percentile $stopEnqueueMs 50), (Get-Percentile $stopEnqueueMs 95), 2)
 } finally {
   if (Test-Path -LiteralPath $tempBase) {
     Remove-Item -LiteralPath $tempBase -Recurse -Force -ErrorAction SilentlyContinue

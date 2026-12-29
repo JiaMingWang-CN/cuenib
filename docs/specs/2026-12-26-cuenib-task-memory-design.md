@@ -1,5 +1,7 @@
 # Cuenib 长任务记忆提醒设计规格
 
+> **状态更新**：本文中的五类主动写入提醒与空目录保存提示已被 [Cuenib 后台记忆提取器设计规格](2026-12-27-cuenib-decoupled-extractor-design.md) 取代；旧纠正词、清单完成与长循环触发已于 2026-12-29 重构中移除，仅显式本地隐私拦截保留（见[双宿主记忆重构计划](../plans/2026-12-29-cuenib-memory-refactor.md)）。
+
 - **状态**：已批准（2026-12-26）
 - **范围**：Windows AGY 与 DSH 本地主会话。仅调整提醒时机。[实施计划](../plans/2026-12-26-cuenib-task-memory.md)
 

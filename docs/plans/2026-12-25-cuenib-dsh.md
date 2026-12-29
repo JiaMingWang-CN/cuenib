@@ -1,6 +1,6 @@
 # Cuenib 接入 DeepSeek Harness 实施计划
 
-- **状态**：待批准（2026-12-25）
+- **状态**：已批准并随 v0.2.0 实现（2026-12-25，验证见 [DSH 验证记录](../validation/2026-12-25-dsh-windows.md)）；独立 `~/.dsh/cuenib/` 等路径约定已由[跨宿主共享记忆库设计规格](../specs/2026-12-26-cuenib-shared-memory-design.md)取代。
 
 > **致执行代理 / 工程师**　批准后本计划只读，用宿主任务列表或会话记录进度。按依赖和 Execution Mode 推进。每项均受 Global Constraints 和 Interfaces 约束。实测偏离 Expected 时先排障。交付前在当前版本复验，分列成功、失败和未验证原因。
 
@@ -14,7 +14,7 @@
 
 ## Execution Mode
 
-待批准时由用户选定
+实施已完成；本节保留原规划约定。
 
 ## Global Constraints
 

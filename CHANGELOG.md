@@ -1,5 +1,23 @@
 # Cuenib 变更记录
 
+## v0.4.0 (2026-12-29)
+
+- **可选后台记忆提取器与轻量化队列重构（`cuenib extract` / `cuenib extractor check [--ping]`）**：
+  - 引入 `ureq 3`（`rustls-no-provider` + `rustls-webpki-roots` + `ring` + `json`，无 OpenSSL DLL）与 `url 2`，支持 `deepseek`、`openai-chat`、`openai-responses` 三种协议；`enabled` 默认为 `false`，仅显式启用才外发与暂存本地队列。
+  - 新增统一 `CollectedTurn` v2 轮次模型与按宿主/会话隔离的本地文件队列（`~/.cuenib/runtime/<host>/extractor/queue/`），先持久化队列再推进采集游标，按 `turn_id` 幂等去重；单会话串行消费者按需启动，满足 `intervalTurns`（默认 5，范围 1–64）、清洗后 6000 字、实质改动/失败修复验证、可靠结束/项目切换或空闲 5 分钟刷出尾批后自动退出并清理原始队列。
+  - 新增大块噪音折叠清洗（文件读取、大段成功日志、失败报错栈保留、代码修改摘要、超长单轮按事件分段保同 `turn_id`）及两步异步整理：Step 1 维护 5 字段滚动会话总结（仅后台衔接，不向主 Agent 注入，支持 checkpoint 复用）；Step 2 检索当前项目与全局库相关旧条目，返回 `create`、`update`、可恢复软作废 `forget` 或 `skip`，区分用户决定、Agent 建议与验证证据；兼容 BOM 与单层 JSON 围栏，非法记忆名及可纠正输出每批最多补试一次，跨会话冲突重读重试，后台写入跳过同域同正文新建与无变更更新并对纯单层短横线列表去重。
+  - 新增 `extractor.allowForget`（默认 `true`），后台仅允许可恢复软作废到 `.trash`（始终禁止永久删除）；设为 `false` 时跳过并记录 `forget_unauthorized`。显式 `memory_write` 仅向本轮附加 `explicitWrites` 引用而不丢弃同轮排错经验；显式 `memory_forget` 轮转遗忘代号并立即清理旧队列与滚动总结；两端遇到空白、截断或格式错误的遗忘代号时暂停消费并保留待处理队列。
+  - AGY 新增扁平 `Stop` Hook（Windows 下禁用父句柄继承，确保 stdout 立即 EOF）并将 `PostToolUse` 改为 `matcher: ".*"` 补齐工具结果（未启用提取器时零锁直接返回 `{}`），轮末日志未写完时后台默认最多等待 30 秒并在超时后保留队列补读；DSH 接入轻量持久化游标采集器（支持 `inheritedEventCount` 分支排除、`compaction/*` 暂停、`turn/end` 落盘确认）、`buildExtractorEnv` 环境隔离及四类读工具读取 `~/.cuenib/config.json` 拦截。
+  - 精简本地隐私拦截：仅当用户明确拒绝记忆或明确禁止外发、发送给外部模型或第三方时整轮排除，只读/一次性/临时任务限制不再拦截；强化脱敏（含残缺 PEM 私钥正文）；常规 `extractor.log`（256 KiB 轮转）不保存对话正文；新增默认关闭的 `extractor.logConversations`（按宿主在 `conversations.jsonl` 最多保留 1 MiB 脱敏总结与证据）。
+- **移除主动写入提醒并统一显式维护规则**：
+  - 移除五类主动写入提醒与空目录保存提示，删除双端旧步数统计、纠正词匹配与清单进度触发（`update_steps`/`todo_write`）；统一双端规则与 `COMPACT_CORE_RULES`（允许自主调用 `memory_list`/`memory_read`，仅用户明确要求时调用 `memory_write`/`memory_forget`/`memory_restore`）。未配置或禁用提取器时无自动保存兜底。
+- **回收站与目录可靠性修复**：
+  - 普通遗忘先校验回收站元数据，损坏或不可读时保留活动条目；恢复和永久清除同步移除该条元数据，提交后同步失败返回 `META_NOT_SYNCED`；活动条目创建和恢复遇目录枚举异常时明确返回 I/O 错误。
+- **验包与基准脚本更新**：
+  - `scripts/check-package.ps1` 增加 `Stop`、空根 `extractor check` 与必须通过 Python PE 解析检查无 OpenSSL DLL 的验证；`scripts/check-dsh-package.ps1` 纳入 `extractor.mjs` 并烟测配置读拦截与环境隔离；`scripts/measure-hook.ps1` 增加 `Stop` 基准。
+- **验证状态**：
+  - 本次重构已通过隔离自动化测试、双宿主验包与 Hook 基准；重构后的两端实机交互会话及真实外部模型运行仍待实测（历史阶段验证见[首版提取器验证](docs/validation/2026-12-27-decoupled-extractor-windows.md)与[双轨触发验证](docs/validation/2026-12-28-dual-track-extractor-windows.md)）。
+
 ## v0.3.3 (2026-12-27)
 
 - **适配 DSH `0.4.0-alpha.3` / `0.4.0-rc.1`**：

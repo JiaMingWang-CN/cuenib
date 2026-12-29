@@ -94,6 +94,7 @@ export async function openHost(options = {}) {
     binPath: stagedExe,
     env: childEnv,
     ...(options.spawn ? { spawn: options.spawn } : {}),
+    ...(options.spawnExtractorHook ? { spawnExtractorHook: options.spawnExtractorHook } : {}),
     ...(options.exchangeWrapper ? { exchangeWrapper: options.exchangeWrapper } : {}),
   });
 
@@ -170,11 +171,82 @@ export async function openHost(options = {}) {
       events,
       __remoteHost: undefined,
       surface: { nodes: [] },
-      snapshotEvents() {
-        return [...events];
+      snapshotEvents(fromSeq = 0, toSeqExclusive = events.length) {
+        return events.slice(fromSeq, toSeqExclusive);
       },
       eventAt(seq) {
         return events.find((e) => e.seq === seq);
+      },
+      appendEvent(type, data) {
+        const seq = events.length;
+        const ev = { type, seq, data };
+        events.push(ev);
+        emitOrWaterfall('session/event', this, ev);
+        return ev;
+      },
+      commitStep({
+        turn,
+        step,
+        text = '',
+        toolCalls = [],
+        ptcCalls = 0,
+        retries = 0,
+        interrupted = false,
+        emitStepEnd = true,
+        splitRecords = 1,
+        messageId = null,
+      }) {
+        this.appendEvent('step/start', { turn, step });
+        for (let r = 0; r < retries; r += 1) {
+          this.appendEvent('assistant/attempt', { turn, step, stream: { retry: r + 1 } });
+          this.appendEvent('llm/retry', { turn, step, attempt: r + 1 });
+        }
+        const parts = [];
+        if (text) parts.push({ type: 'text', text });
+        for (const tc of toolCalls) {
+          parts.push({ type: 'tool-call', id: tc.id ?? `call-${turn}-${step}-${parts.length}`, name: tc.name });
+        }
+        const count = Math.max(1, splitRecords);
+        for (let s = 0; s < count; s += 1) {
+          const msgId = messageId ?? `asst-${turn}-${step}`;
+          const ev = this.appendEvent('assistant/message', {
+            turn,
+            step,
+            interrupted,
+            message: {
+              id: msgId,
+              role: 'assistant',
+              content: s === 0 ? parts : [{ type: 'text', text: `[part-${s + 1}]` }],
+            },
+          });
+          this.surface.nodes.push(ev.seq);
+        }
+        for (const tc of parts.filter(part => part.type === 'tool-call')) {
+          this.appendEvent('tool/call', {
+            turn,
+            step,
+            callId: tc.id,
+            name: tc.name,
+          });
+          this.appendEvent('tool/result', {
+            turn,
+            step,
+            id: tc.id,
+            isError: false,
+          });
+        }
+        for (let p = 0; p < ptcCalls; p += 1) {
+          this.appendEvent('tool/ptc-dispatch-start', { turn, step, index: p });
+          this.appendEvent('tool/ptc-dispatch', { turn, step, index: p, name: `ptc_inner_${p}` });
+        }
+        if (emitStepEnd) {
+          this.appendEvent('step/end', { turn, step });
+        }
+      },
+      commitCompaction() {
+        this.appendEvent('compaction/start', {});
+        this.appendEvent('compaction/summary', { text: 'summary' });
+        this.appendEvent('compaction/end', {});
       },
       switchWorkspace(cwd, host = undefined) {
         const seq = events.length;
@@ -193,6 +265,17 @@ export async function openHost(options = {}) {
         const ev = { type: 'user/message', seq, data: msg };
         events.push(ev);
         this.surface.nodes.push(seq);
+        emitOrWaterfall('session/event', this, ev);
+        return ev;
+      },
+      commitAssistantMessage(text) {
+        const seq = events.length;
+        const ev = {
+          type: 'assistant/message',
+          seq,
+          data: { content: [{ type: 'text', text }] },
+        };
+        events.push(ev);
         emitOrWaterfall('session/event', this, ev);
         return ev;
       },
@@ -293,9 +376,12 @@ export async function openHost(options = {}) {
     initRoot,
     seedNote,
     runPreStep: (payload, baseNext) => runWaterfall('agent/pre-step', payload, baseNext),
+    runPreExecute: (exec, nextDecision) => runWaterfall('tools/pre-execute', exec, nextDecision),
     runAssemble: (assembly, context) =>
       runWaterfall('system-prompt/assemble', assembly, context, async () => assembly),
+    emitSessionEvent: (session, event) => emitOrWaterfall('session/event', session, event),
     emitToolResult: (exec, result) => emitOrWaterfall('tools/result', exec, result),
+    emitTurnStopping: (payload) => emitOrWaterfall('agent/turn-stopping', payload),
     close,
   };
 }

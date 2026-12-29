@@ -154,6 +154,11 @@ fn soft_forget_two_versions_distinct_trash_ids_restore_and_exists_conflict() {
     );
     assert_ne!(restored1["isError"], json!(true), "{restored1}");
     assert_eq!(restored1["id"], "约定");
+    let meta_path = fx.root_dir().join("global/.trash/.trash-meta.json");
+    let metadata: serde_json::Value =
+        serde_json::from_slice(&fs::read(meta_path).unwrap()).unwrap();
+    assert!(metadata.get(&trash_id_1).is_none(), "{metadata}");
+    assert!(metadata.get(&trash_id_2).is_some(), "{metadata}");
 
     // Restoring v2 when active 'conv' exists returns EXISTS and preserves trash v2
     let exists_err = fx.call_bound(
@@ -352,6 +357,10 @@ fn permanent_delete_wildcards_empty_reason_merge_partial_and_host_policy() {
     );
     assert_ne!(purge_trash["isError"], json!(true), "{purge_trash}");
     assert_eq!(purge_trash["permanent"], json!(true));
+    let meta_path = fx.root_dir().join("global/.trash/.trash-meta.json");
+    let metadata: serde_json::Value =
+        serde_json::from_slice(&fs::read(meta_path).unwrap()).unwrap();
+    assert!(metadata.get(&dst_trash_id).is_none(), "{metadata}");
 
     // No-project / ambiguous multi-root session denies project forget/restore with SCOPE_DENIED
     let ws2 = fx.base_dir.join("ws-other");
@@ -382,4 +391,110 @@ fn permanent_delete_wildcards_empty_reason_merge_partial_and_host_policy() {
     );
     assert_eq!(denied_restore["isError"], json!(true));
     assert_eq!(denied_restore["code"], "SCOPE_DENIED");
+}
+
+#[test]
+fn soft_forget_preserves_original_when_trash_metadata_cannot_be_loaded() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let mut fx = Fixture::new("trash-meta-preflight");
+    let ws = fx.workspace_dir.clone();
+    let scope = std::slice::from_ref(&ws);
+    let created = fx.call_bound(
+        "sess-meta",
+        scope,
+        "memory_write",
+        json!({
+            "scope": "global", "id": "example", "expectAbsent": true,
+            "note": { "name": "example", "description": "Example", "body": "Keep this." }
+        }),
+    );
+    let active = fx.root_dir().join("global/example.md");
+    let original = fs::read(&active).unwrap();
+    let trash = fx.root_dir().join("global/.trash");
+    fs::create_dir(&trash).unwrap();
+    let path = trash.join(".trash-meta.json");
+    for (metadata, locked, expected_code) in [
+        (b"{broken".as_slice(), false, "CORRUPT_FILE"),
+        (b"{}".as_slice(), true, "IO_ERROR"),
+    ] {
+        fs::write(&path, metadata).unwrap();
+        let lock = locked.then(|| {
+            fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&path)
+                .unwrap()
+        });
+        let result = fx.call_bound(
+            "sess-meta",
+            scope,
+            "memory_forget",
+            json!({
+                "scope": "global", "id": "example", "base": created["revision"],
+                "reason": "Move to trash."
+            }),
+        );
+        drop(lock);
+        assert_eq!(result["code"], expected_code, "{result}");
+        assert_eq!(fs::read(&active).unwrap(), original);
+        assert_eq!(fs::read(&path).unwrap(), metadata);
+        assert_eq!(fs::read_dir(&trash).unwrap().count(), 1);
+    }
+}
+
+#[test]
+fn trash_metadata_failure_after_restore_keeps_committed_entry_and_warns() {
+    let mut fx = Fixture::new("trash-restore-warning");
+    let ws = fx.workspace_dir.clone();
+    let scope = std::slice::from_ref(&ws);
+    let created = fx.call_bound(
+        "sess-meta",
+        scope,
+        "memory_write",
+        json!({
+            "scope": "global", "id": "restore-me", "expectAbsent": true,
+            "note": { "name": "restore-me", "description": "Example", "body": "Keep this." }
+        }),
+    );
+    let trashed = fx.call_bound(
+        "sess-meta",
+        scope,
+        "memory_forget",
+        json!({
+            "scope": "global", "id": "restore-me", "base": created["revision"], "reason": "Move."
+        }),
+    );
+    let trash_id = trashed["trashId"].as_str().unwrap();
+    let read = fx.call_bound(
+        "sess-meta",
+        scope,
+        "memory_read",
+        json!({
+            "scope": "global", "id": trash_id, "trash": true
+        }),
+    );
+    let dir = fx.root_dir().join("global");
+    let path = dir.join(".trash/.trash-meta.json");
+    fs::write(&path, b"{broken").unwrap();
+    let outcome = fx.call_bound(
+        "sess-meta",
+        scope,
+        "memory_restore",
+        json!({
+            "scope": "global", "id": trash_id, "base": read["revision"], "reason": "Restore."
+        }),
+    );
+    assert_eq!(outcome["id"], "restore-me", "{outcome}");
+    assert!(
+        outcome["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|warning| { warning.as_str().unwrap().starts_with("META_NOT_SYNCED") }),
+        "{outcome}"
+    );
+    assert!(dir.join("restore-me.md").is_file());
+    assert!(!dir.join(".trash").join(format!("{trash_id}.md")).exists());
+    assert_eq!(fs::read(path).unwrap(), b"{broken");
 }

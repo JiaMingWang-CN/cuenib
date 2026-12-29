@@ -189,6 +189,10 @@ pub(crate) fn read_instance(path: &Path) -> Result<(Vec<u8>, String)> {
     Ok((bytes, id))
 }
 
+pub(crate) fn file_instance_of(file: &fs::File) -> Result<String> {
+    instance(file.as_raw_handle())
+}
+
 pub struct GuardedHandle {
     handle: HANDLE,
 }
@@ -591,6 +595,79 @@ impl SessionLock {
 }
 
 impl Drop for SessionLock {
+    fn drop(&mut self) {
+        unsafe {
+            let mut overlapped: OVERLAPPED = std::mem::zeroed();
+            let _ = UnlockFileEx(self.handle, 0, u32::MAX, u32::MAX, &mut overlapped);
+            let _ = CloseHandle(self.handle);
+        }
+    }
+}
+
+/// Non-blocking cross-process exclusive lock for background extractor runs.
+/// Returns `Ok(None)` immediately if another extractor owns the session lock.
+pub(crate) struct ExtractLock {
+    handle: HANDLE,
+}
+
+impl ExtractLock {
+    pub(crate) fn try_acquire(root: &Path, session_id: &str) -> Result<Option<Self>> {
+        let host_sub = crate::host::current_host_dir_name();
+        let dir = ensure_dir_chain_safe(
+            root,
+            &["runtime", host_sub, "extractor"],
+            CuenibError::root_conflict,
+        )?;
+        let key = sha256_hex(session_id.as_bytes());
+        let lock_path = dir.join(format!("{}.lock", &key[..32]));
+        if crate::catalog::is_reparse_point(&lock_path) {
+            return Err(CuenibError::scope_denied(
+                "cannot lock a linked extractor lock file",
+            ));
+        }
+        let wide = to_wide_null(&lock_path);
+        unsafe {
+            let handle = CreateFileW(
+                wide.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null(),
+                OPEN_ALWAYS,
+                FILE_ATTRIBUTE_NORMAL,
+                std::ptr::null_mut(),
+            );
+            if handle == INVALID_HANDLE_VALUE {
+                return Err(CuenibError::io("failed to open extractor lock file"));
+            }
+            if let Err(err) = validate_handle_safety(&dir, handle) {
+                CloseHandle(handle);
+                return Err(err);
+            }
+            let mut overlapped: OVERLAPPED = std::mem::zeroed();
+            let ok = LockFileEx(
+                handle,
+                LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                0,
+                u32::MAX,
+                u32::MAX,
+                &mut overlapped,
+            );
+            if ok != 0 {
+                return Ok(Some(Self { handle }));
+            }
+            let code = GetLastError();
+            CloseHandle(handle);
+            if code == ERROR_LOCK_VIOLATION {
+                return Ok(None);
+            }
+            Err(CuenibError::io(format!(
+                "failed to acquire extractor lock (win32 {code})"
+            )))
+        }
+    }
+}
+
+impl Drop for ExtractLock {
     fn drop(&mut self) {
         unsafe {
             let mut overlapped: OVERLAPPED = std::mem::zeroed();
@@ -1028,20 +1105,25 @@ pub(crate) fn read_safe_file(dir: &Path, path: &Path) -> Result<Vec<u8>> {
 /// Restores missing target files from orphaned `.tx-*.bak` (or `.tx-*.new`)
 /// transaction files without ever overwriting an existing valid target.
 pub fn recover_orphaned_tx(dir: &Path) -> Result<usize> {
-    if !dir.exists() {
-        return Ok(0);
-    }
-    if crate::catalog::is_reparse_point(dir) {
+    let meta = match fs::symlink_metadata(dir) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => {
+            return Err(CuenibError::io(format!(
+                "failed to inspect transaction directory: {err}"
+            )));
+        }
+    };
+    if crate::catalog::meta_is_reparse_point(&meta) {
         return Err(CuenibError::scope_denied(
             "scope directory is a reparse point",
         ));
     }
     let mut recovered = 0usize;
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Ok(0);
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
+    let scan_error =
+        |err| CuenibError::io(format!("failed to enumerate transaction directory: {err}"));
+    for entry in fs::read_dir(dir).map_err(scan_error)? {
+        let path = entry.map_err(scan_error)?.path();
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };

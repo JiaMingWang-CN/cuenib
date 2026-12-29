@@ -36,6 +36,14 @@ export function setTestOptions(opts) {
 }
 
 /**
+ * Return the effective environment for DSH plugin operations (respects test overrides).
+ * @returns {NodeJS.ProcessEnv}
+ */
+export function getEffectiveEnv() {
+  return testOptions?.env ?? process.env;
+}
+
+/**
  * Create a protocol error preserving the machine-readable `code`.
  * @param {string} code
  * @param {string} message
@@ -227,6 +235,82 @@ function exchangeDirect(request, signal, options = {}) {
     stdinWritten = true;
     child.stdin.end(payload, 'utf8');
   });
+}
+
+const ALLOWED_PROXY_KEYS = new Set([
+  'HTTP_PROXY',
+  'HTTPS_PROXY',
+  'NO_PROXY',
+]);
+
+/**
+ * Build an isolated environment for the background `cuenib.exe extract --host dsh`
+ * subprocess: starts from `buildCleanEnv`, appends standard proxy variables, and
+ * optionally appends ONLY the single explicitly declared API key env var.
+ * @param {NodeJS.ProcessEnv} [baseEnv]
+ * @param {string | null} [apiKeyEnvName]
+ * @returns {Record<string, string>}
+ */
+export function buildExtractorEnv(baseEnv = process.env, apiKeyEnvName = null) {
+  const clean = buildCleanEnv(baseEnv);
+  for (const [k, v] of Object.entries(baseEnv)) {
+    if (v === undefined) continue;
+    if (ALLOWED_PROXY_KEYS.has(k.toUpperCase())) {
+      clean[k] = v;
+    }
+  }
+  if (typeof apiKeyEnvName === 'string' && /^[A-Za-z_][A-Za-z0-9_]*$/.test(apiKeyEnvName)) {
+    const upper = apiKeyEnvName.toUpperCase();
+    if (!ALLOWED_ENV_KEYS.has(upper) && !ALLOWED_PROXY_KEYS.has(upper) && baseEnv[apiKeyEnvName] !== undefined) {
+      clean[apiKeyEnvName] = baseEnv[apiKeyEnvName];
+    }
+  }
+  return clean;
+}
+
+/**
+ * Fire-and-forget spawn of `cuenib.exe extract --host dsh` delivering a single
+ * bounded JSON snapshot over an independent stdin pipe.
+ * @param {object} snapshot
+ * @param {string | null} [apiKeyEnvName]
+ * @param {{ binPath?: string, env?: NodeJS.ProcessEnv, spawn?: typeof spawn }} [options]
+ */
+export function spawnExtractor(snapshot, apiKeyEnvName = null, options = {}) {
+  const merged = testOptions ? { ...testOptions, ...options } : options;
+  if (typeof merged.spawnExtractorHook === 'function') {
+    return merged.spawnExtractorHook(snapshot, apiKeyEnvName);
+  }
+  const binPath = merged.binPath ?? BIN_PATH;
+  const spawnFn = merged.spawn ?? spawn;
+  const env = buildExtractorEnv(merged.env ?? process.env, apiKeyEnvName);
+  const payload = JSON.stringify(snapshot);
+  if (Buffer.byteLength(payload, 'utf8') > 512 * 1024) {
+    return false;
+  }
+  try {
+    const child = spawnFn(binPath, ['extract', '--host', 'dsh'], {
+      shell: false,
+      detached: true,
+      windowsHide: true,
+      stdio: ['pipe', 'ignore', 'ignore'],
+      env,
+    });
+    child.on('error', () => {
+      // Best-effort background extraction must never throw into host loop.
+    });
+    if (child.stdin) {
+      child.stdin.on('error', () => {
+        // Ignore EPIPE / closed pipe errors on background child.
+      });
+      child.stdin.end(payload, 'utf8');
+    }
+    if (typeof child.unref === 'function') {
+      child.unref();
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**

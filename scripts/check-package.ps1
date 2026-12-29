@@ -61,6 +61,20 @@ if ($server.cwd -ne '${PLUGIN_ROOT}') {
   throw "mcp_config.json cwd must be '`${PLUGIN_ROOT}', got '$($server.cwd)'"
 }
 
+$hooksCfg = Get-Content -LiteralPath (Join-Path $distDir "hooks.json") -Raw | ConvertFrom-Json
+$stopHooks = $hooksCfg.cuenib.Stop
+if ($null -eq $stopHooks -or @($stopHooks).Count -lt 1) {
+  throw "hooks.json must declare a flat Stop hook handler"
+}
+if ($stopHooks[0].command -ne ".\bin\cuenib.exe hook" -or $stopHooks[0].timeout -ne 10) {
+  throw "hooks.json Stop hook must invoke '.\bin\cuenib.exe hook' with timeout 10"
+}
+foreach ($pre in @($hooksCfg.cuenib.PreToolUse)) {
+  if ($pre.matcher -match '(read_file|view_file)') {
+    throw "hooks.json PreToolUse must not add high-frequency read hook matcher: $($pre.matcher)"
+  }
+}
+
 $tempBase = Join-Path ([System.IO.Path]::GetTempPath()) ("cuenib 验包 测试\" + [System.Guid]::NewGuid().ToString("N"))
 $stagedPlugin = Join-Path $tempBase "plugin"
 $tempHome = Join-Path $tempBase "home"
@@ -199,6 +213,37 @@ try {
     }
 
     Write-Host "PASS: Staged dual-entry smoke test (Chinese + space path, 5 tools) succeeded."
+
+    # 2b. Isolated empty-root extractor check (zero network, legal disabled exit 0)
+    $checkHome = Join-Path $tempBase "check-home"
+    New-Item -ItemType Directory -Force -Path $checkHome | Out-Null
+    $psiCheck = [System.Diagnostics.ProcessStartInfo]::new()
+    $psiCheck.FileName = $stagedExe
+    $psiCheck.Arguments = "extractor check"
+    $psiCheck.WorkingDirectory = $stagedPlugin
+    $psiCheck.UseShellExecute = $false
+    $psiCheck.RedirectStandardOutput = $true
+    $psiCheck.RedirectStandardError = $true
+    $psiCheck.StandardOutputEncoding = [System.Text.UTF8Encoding]::new($false)
+    $psiCheck.StandardErrorEncoding = [System.Text.UTF8Encoding]::new($false)
+    $psiCheck.Environment["USERPROFILE"] = $checkHome
+    $psiCheck.Environment["HOME"] = $checkHome
+    $procCheck = [System.Diagnostics.Process]::Start($psiCheck)
+    $checkOut = $procCheck.StandardOutput.ReadToEnd()
+    $checkErr = $procCheck.StandardError.ReadToEnd()
+    if (-not $procCheck.WaitForExit(10000)) {
+      $procCheck.Kill()
+      throw "extractor check timed out"
+    }
+    if ($procCheck.ExitCode -ne 0) {
+      throw "extractor check failed with exit $($procCheck.ExitCode): $checkErr"
+    }
+    $checkJson = $checkOut | ConvertFrom-Json
+    if ($checkJson.status -ne "disabled") {
+      throw "expected empty-root extractor check status 'disabled', got '$($checkJson.status)'"
+    }
+    Assert-FilePresent -Path (Join-Path $checkHome ".cuenib\cuenib.root.json") -Label "v2 root marker"
+    Write-Host "PASS: Isolated empty-root extractor check succeeded."
   } finally {
     $env:USERPROFILE = $envOldUser
     $env:HOME = $envOldHome
@@ -218,40 +263,66 @@ try {
     Write-Host "SKIP: agy CLI not found on PATH; host manifest validation pending on a machine with AGY."
   }
 
-  # 4. PE import DLL inspection (via python if available)
-  $python = Get-Command python -ErrorAction SilentlyContinue
-  if ($null -ne $python -and -not $SkipCopy) {
-    $dlls = & $python.Source -c @"
+  # 4. Inspect the executable staged for either build or verification.
+  $python = Get-Command python -CommandType Application -ErrorAction SilentlyContinue |
+    Select-Object -First 1
+  if ($null -eq $python) {
+    throw "Python is required to inspect the staged executable's PE DLL imports."
+  }
+  $dlls = & $python.Source -c @"
 import struct, sys
-p = sys.argv[1]
-data = open(p, 'rb').read()
-pe = struct.unpack_from('<I', data, 0x3c)[0]
-num_sec = struct.unpack_from('<H', data, pe+6)[0]
-opt_size = struct.unpack_from('<H', data, pe+20)[0]
+
+with open(sys.argv[1], 'rb') as executable:
+    data = executable.read()
+
+pe, = struct.unpack_from('<I', data, 0x3c)
+if data[:2] != b'MZ' or data[pe:pe+4] != b'PE\0\0':
+    raise ValueError('not a PE file')
+num_sec, = struct.unpack_from('<H', data, pe+6)
+opt_size, = struct.unpack_from('<H', data, pe+20)
 opt = pe + 24
-imp_rva, imp_size = struct.unpack_from('<II', data, opt+120)
-secs = []
-for i in range(num_sec):
-    s = opt + opt_size + i*40
-    va, vsize, ptr, psize = struct.unpack_from('<IIII', data, s+12)
-    secs.append((va, max(vsize, psize), ptr))
-def rva2off(r):
-    for va, sz, ptr in secs:
-        if va <= r < va + sz:
-            return ptr + (r - va)
-    return None
-off = rva2off(imp_rva)
+magic, = struct.unpack_from('<H', data, opt)
+directories = {0x10b: 96, 0x20b: 112}[magic]
+if opt_size < directories + 16:
+    raise ValueError('missing PE import directory')
+imp_rva, imp_size = struct.unpack_from('<II', data, opt+directories+8)
+sections = [
+    struct.unpack_from('<IIII', data, opt+opt_size+i*40+8)
+    for i in range(num_sec)
+]
+
+def rva_offset(rva):
+    for _, va, raw_size, raw_start in sections:
+        if va <= rva < va + raw_size:
+            offset = raw_start + rva - va
+            if offset < len(data):
+                return offset
+    raise ValueError(f'PE import RVA outside file data: {rva:#x}')
+
 names = []
-while off is not None:
-    name_rva = struct.unpack_from('<I', data, off+12)[0]
-    if name_rva == 0: break
-    no = rva2off(name_rva)
-    end = data.find(b'\x00', no)
-    names.append(data[no:end].decode('ascii', 'ignore'))
-    off += 20
+off = rva_offset(imp_rva)
+for i in range(0, imp_size - 19, 20):
+    descriptor = struct.unpack_from('<IIIII', data, off+i)
+    if not any(descriptor):
+        break
+    name_offset = rva_offset(descriptor[3])
+    name_end = data.index(b'\0', name_offset)
+    name = data[name_offset:name_end].decode('ascii')
+    if not name:
+        raise ValueError('empty PE import name')
+    names.append(name)
+else:
+    raise ValueError('unterminated PE import table')
+if not names:
+    raise ValueError('no DLLs found in PE import table')
 print(', '.join(names))
 "@ $stagedExe
-    Write-Host "PE Imports: $dlls"
+  if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($dlls)) {
+    throw "PE DLL import inspection failed (Python exit $LASTEXITCODE)."
+  }
+  Write-Host "PE Imports: $dlls"
+  if ($dlls -match '(?i)(libssl|libcrypto|openssl)') {
+    throw "Forbidden OpenSSL DLL dependency found in PE imports: $dlls"
   }
 
   # 5. Candidate local archive + SHA-256 (do not publish)

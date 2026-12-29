@@ -7,7 +7,7 @@
 
 [简体中文](README.md)
 
-Cuenib is a local long-term memory plugin for Antigravity (AGY) Desktop / CLI and DeepSeek Harness (DSH) on Windows x64. The v0.3.3 DSH plugin supports `0.4.0-alpha.1`, `0.4.0-alpha.2`, `0.4.0-alpha.3`, and `0.4.0-rc.1` with no version exemption needed.
+Cuenib is a local long-term memory plugin for Antigravity (AGY) Desktop / CLI and DeepSeek Harness (DSH) on Windows x64. The v0.4.0 DSH plugin supports `0.4.0-alpha.1`, `0.4.0-alpha.2`, `0.4.0-alpha.3`, and `0.4.0-rc.1` with no version exemption needed.
 
 Both [compatibility checks on 0.4.0-rc.1](docs/validation/2026-12-27-dsh-rc1.md) and [compatibility checks on alpha.2](docs/validation/2026-12-26-dsh-alpha2.md) used the real Headless runtime with a local mock model (`alpha.1`/`alpha.2` were not re-run and `alpha.3` was not tested standalone). [Earlier live tests on alpha.1](docs/validation/2026-12-25-dsh-windows.md) covered four Desktop modes. These have yet to be repeated on `alpha.2` or `rc.1`. Two-way Desktop/CLI use remains unverified. See also [AGY live acceptance](docs/acceptance.md).
 
@@ -19,9 +19,43 @@ The goal is to carry personal preferences, project conventions and verified less
 
 [Pre-release checks for v0.3.1](docs/validation/2026-12-26-task-memory-windows.md) covered four live sessions per host. AGY used the corrected heading in a fresh session. DSH initially missed the heading. After the user clarified the reporting rules, a fresh session used the project virtual environment, the new heading, and a separate section for unverified items. This round did not cover every DSH mode.
 
+## Optional Background Memory Extractor
+
+Cuenib removes the five legacy proactive write reminders and the empty-catalog save prompt. The main Agent may call `memory_list` / `memory_read` autonomously, and calls `memory_write` / `memory_forget` / `memory_restore` only when the user explicitly asks. **When the extractor is unconfigured, disabled, invalid, or unreachable, there is no automatic save fallback.**
+
+Initialize `~/.cuenib/` via a host session or `cuenib extractor check` first (zero network; initializes empty/missing roots as v2). Then create `~/.cuenib/config.json` manually (strongly prefer `env:` instead of plaintext keys):
+
+```json
+{
+  "extractor": {
+    "enabled": true,
+    "allowForget": true,
+    "logConversations": false,
+    "provider": "deepseek",
+    "modelName": "deepseek-chat",
+    "apiKey": "env:DEEPSEEK_API_KEY",
+    "url": "https://api.deepseek.com",
+    "reasoningEffort": "",
+    "intervalTurns": 5
+  }
+}
+```
+
+- **Disabled by default**: `enabled` defaults to `false`; outbound requests and local queue persistence only happen when explicitly set to `true`.
+- **Collection and async batching**: Both hosts emit unified turns (user text, visible assistant replies, tool calls and results with large-noise folding and basic redaction) into a per-host, per-session local file queue (`~/.cuenib/runtime/<host>/extractor/queue/`). A single-session Rust worker drains the queue when any trigger hits: `intervalTurns` accumulated (default 5, range 1–64), 6,000 cleaned characters, a substantive code edit or error-fix-verify turn, a reliable end/project-switch signal, or after 5 minutes of idle time (then exits). Consumed raw queue files are deleted immediately.
+- AGY waits up to 30 seconds by default for the final transcript entry. Incomplete turns stay queued for the next worker in the same session. Both hosts pause processing and preserve pending turns if the generation marker is empty, truncated, or malformed.
+- **Two-step curation**: Step 1 maintains a rolling 5-field session summary (backend-only, never injected into the main Agent). Step 2 retrieves relevant active memories from the current project and global scope and returns `create`, `update`, recoverable soft `forget`, or `skip`. Step 2 retries reuse the persisted Step 1 checkpoint; cross-session conflicts trigger one re-read and re-plan.
+- The summary prompt prioritizes outcomes, confirmed choices, troubleshooting evidence and open questions. The curator asks for new evidence and distinguishes user decisions from agent suggestions. Models can still misinterpret these, so check consequential decisions against the original conversation.
+- **Permissions and explicit-first**: `allowForget` defaults to `true` (reversible soft-delete to `.trash` only; permanent delete is always forbidden). Setting `allowForget: false` skips forget actions with log reason `forget_unauthorized` without blocking sibling actions. When the user explicitly asks to remember something, the main Agent writes immediately via memory tools; background curation skips already-covered facts while still extracting distinct troubleshooting lessons from the same turn. Explicit `memory_forget` rotates the session generation and purges stale queued turns and rolling summaries.
+- **Local privacy filter**: Turns are excluded locally before queueing only when the user explicitly forbids remembering, saving to memory, or sending data to external models/third parties. Read-only, one-off, or implementation restrictions do not block extraction. Basic redaction does not catch every secret.
+- **Diagnostics**: `extractor.log` (256 KiB rotating) records validation reasons, session hashes, attempt counts, and error categories without conversation text. `extractor.logConversations` (default off) retains up to 1 MiB of redacted summaries and evidence in `~/.cuenib/runtime/<host>/extractor/conversations.jsonl`.
+- **Shell boundary**: DSH blocks `read`, `read_file`, `read_image`, and `str_replace_editor` from reading `~/.cuenib/config.json`, and both hosts block direct writes to `~/.cuenib/`. Neither rules nor tool guards isolate Shell access.
+- **Diagnostics CLI**: Run `cuenib extractor check` (offline by default) or `cuenib extractor check --ping` (sends one synthetic probe with no user data).
+- **Validation status**: This refactor passed isolated automated tests, dual-package verification, and hook latency benchmarks. Live interactive sessions on AGY/DSH and real external model runs remain unverified. Earlier records: [initial extractor checks](docs/validation/2026-12-27-decoupled-extractor-windows.md) and [dual-track trigger checks](docs/validation/2026-12-28-dual-track-extractor-windows.md).
+
 ## Entry points, tools, and storage
 
-- AGY runs `cuenib hook` for `PreInvocation`, `PreToolUse`, and `PostToolUse` matched strictly to `^update_steps$` (read-only checklist observation returning `{}`), and `cuenib mcp` for the MCP server. Both share the bundled `cuenib.exe` (no Node or Rust runtime required; target Windows systems need standard `VCRUNTIME140.dll`).
+- AGY runs `cuenib hook` for `PreInvocation`, `PreToolUse`, `PostToolUse` (`matcher: ".*"` to pair tool results; zero-lock `{}` fast return when extraction is disabled), and `Stop`, and `cuenib mcp` for the MCP server. Both share the bundled `cuenib.exe` (no Node or Rust runtime required; target Windows systems need standard `VCRUNTIME140.dll`).
 - Exposed MCP tools: `memory_list`, `memory_read`, `memory_write`, `memory_forget`, and `memory_restore`.
 - In both AGY and DSH, choose one condition for `memory_write`. To create a note, set `expectAbsent=true` and `id=note.name` and omit `base`. To update a note, call `memory_read` in the current session, pass the returned `revision` as `base`, and omit `expectAbsent`.
 - AGY Desktop, AGY CLI, and DeepSeek Harness (DSH) share the neutral v2 knowledge root `~/.cuenib/` (resolved from `USERPROFILE`, falling back to `HOME`, ignoring `DSH_HOME`):
@@ -29,7 +63,7 @@ The goal is to carry personal preferences, project conventions and verified less
   - `global/`: shared personal preferences across hosts
   - `projects/<project-id>/`: project memories isolated by canonical full workspace path (subdirectories and separate worktrees stay independent)
   - Each scope keeps its own `.trash/`, shared `.meta.json` baseline, and `.lock` read/write lock.
-  - `runtime/agy/{bindings,sessions}/` and `runtime/dsh/{dsh-tickets,sessions}/`: isolated per-host runtime state and one-time credentials. Even identical `session_id` values never share read proofs, delivery state, reminders, or credentials across hosts.
+  - `runtime/agy/{bindings,sessions,extractor}/` and `runtime/dsh/{dsh-tickets,sessions,extractor}/`: isolated per-host runtime state, one-time credentials, and extractor state (progress, forgetting generation, logs). Even identical `session_id` values never share read proofs, delivery state, extractor progress, or credentials across hosts.
   - **Concurrency & degradation**: Cooperating processes take Win32 shared read / exclusive write locks (max 3 s per lock, 8 s shared request budget; steady-state scans perform zero cache writes and take no exclusive lock). Lock timeouts return `IO_ERROR` without committing on explicit write/read; auto-delivery degrades before output with a plain-text notice without clobbering confirmed baselines, and preserves pending state if post-output confirmation fails.
   - Cuenib never migrates or cleans up legacy memory stores; unknown non-empty roots, v1/corrupt markers, reparse points, or hard links return `ROOT_CONFLICT` / `SCOPE_DENIED` / `UNSAFE_REPLACE` without overwriting anything.
 - **DeepSeek Harness (DSH) native integration**:
@@ -41,6 +75,8 @@ The goal is to carry personal preferences, project conventions and verified less
 2. **DSH Host bundle** — Download `cuenib-dsh-windows-x64.zip` and its `.sha256` file from the same release. Verify the checksum, extract to a dedicated folder, add it through DSH Plugin Manager, then restart DSH.
 
 ## Building and verifying locally
+
+AGY package validation requires `python` on PATH to inspect the Windows executable’s PE import table.
 
 ```powershell
 cargo fmt --all -- --check
@@ -71,15 +107,15 @@ The two packaging scripts produce mutually exclusive archives (`dist/cuenib-wind
 
 ## Maintaining memories
 
-On the first catalog delivery in a new session, even an empty catalog reminds the agent to check for lasting user conventions before starting work and to include a final check for verified lessons or stale notes in multi-step task lists. DSH supports `standard`, `ptc`, `minimal`, and `cordis` (`chat` keeps the host allowlist): deliveries are wrapped in `<system-reminder>` and appended at the end of step messages, `ptc` prompts show `await tools.memory_*` usage, and `minimal` attaches compact core rules when `complete: true` clears the system prompt section. Later reminders fire at most once per request on explicit corrections, checklist stage/wrap-up milestones, an 8-turn interval, or a stalled/long-loop fallback; clause-scoped no-save requests (e.g. "Do not save this result to memory"), read-only, or one-off requests suppress optional save reminders for the turn, and successful mutations apply a 5-call cooldown while muting the legacy long-loop fallback. When AGY session state cannot be written, optional reminders are skipped and temporary files cleaned up without blocking work. No stop-continuation hook is registered.
+A new session receives a bounded catalog, including an explicit status when it is empty. DSH supports `standard`, `ptc`, `minimal`, and `cordis` (`chat` follows the host allowlist). It wraps catalogs in `<system-reminder>` and appends them to step messages. The `ptc` mode shows `await tools.memory_*` usage, and `minimal` attaches compact core rules when the host clears the system rules. With background extraction enabled, both hosts collect completed turns and hand them to the background worker for batched or event-driven curation (see **Optional Background Memory Extractor** above).
 
-In Chinese, “请记住，以后不要保存明文密码” asks the agent to remember a rule against storing plaintext passwords. “不要把这次的结果写入记忆” suppresses reminders. If AGY cannot persist that choice at turn start, Cuenib checks it again when a later call supplies the same request and saves the flag once the session state is writable.
+“请记住，以后不要保存明文密码” expresses a lasting rule against storing plaintext passwords. The local privacy filter excludes a turn only when the full user input explicitly asks not to remember it or save it to memory, or forbids sending it externally or to an external model or third parties. Read-only, one-off, temporary, and implementation restrictions such as “Fix this bug, but do not modify the public API” no longer suppress extraction: the turn is still sent after basic redaction so the configured model can decide what is worth keeping, with instructions not to save the temporary constraints themselves. To keep a turn from being sent to the configured model, say explicitly “Do not remember this” or “Do not send this to an external model.”
 
-Both hosts block direct file-write and patch tools from mutating `~/.cuenib/` (both knowledge dirs and all host `runtime/` subdirs), while leaving read-only tools, shell tools, adjacent same-prefix folders, and deprecated legacy directories unaffected. Conflict and precondition errors include the current revision or conflicting ID with the next step to self-correct. Diagnostics and catalog content take priority when space is limited.
+Both hosts block direct file writes and patches to `~/.cuenib/`. DSH also blocks four supported read tools from accessing `~/.cuenib/config.json` directly, as described above. Conflict and precondition errors provide the current revision or conflicting ID when available, with the next step to resolve the issue.
 
 Because knowledge is shared across hosts, prefer host-agnostic conventions and lessons; when recording a host-specific tip, prefix its summary with `"仅 AGY："` / `"仅 DSH："` (or host tag).
 
-Agents should check for duplicates, skip temporary requests and sensitive information, and respect instructions against saving. Project conventions belong only to the current project. The reminder itself saves no conversation and cannot guarantee a tool call. To verify a saved convention, ask the agent to list and read it in a new session.
+Agents should check for duplicates, skip temporary requests and sensitive information, and respect instructions against saving. Project conventions belong only to the current project. The catalog helps the agent find relevant memories. To verify a saved convention, ask the agent to list and read it in a new session.
 
 **Prefer asking the agent to create, edit, rename and organize memories.** Ask it to check that the name, summary and body agree. For example, “Update the package manager convention to use pnpm in both the summary and the installation command.”
 
@@ -89,7 +125,7 @@ Direct Markdown edits are also supported. Check the name and summary when editin
 
 In DSH CLI 0.4.0-alpha.1, `memory_write` succeeded without a prompt in `read-only` mode with either `ask` or `never`. Do not rely on this preset to prevent memory writes.
 
-- Regular forgetting (`memory_forget`, default `permanent=false`) moves the entry into the scope’s `.trash/` under a unique `trashId` (multiple deleted versions of the same ID coexist). Inspect them via `memory_list(trash=true)` / `memory_read(trash=true)` and pass the exact `trashId` to `memory_restore`.
+- Regular forgetting (`memory_forget`, default `permanent=false`) moves the entry into the scope’s `.trash/` under a unique `trashId` (multiple deleted versions of the same ID coexist). Inspect them via `memory_list(trash=true)` / `memory_read(trash=true)` and pass the exact `trashId` to `memory_restore`. Soft forgetting preserves the active entry if trash metadata is corrupt or unreadable. Restoring or permanently purging a trash entry removes its metadata record. If synchronization fails after the operation commits, the result includes `META_NOT_SYNCED`.
 - **Tool-level permission limit**: Cuenib never emits `allow` or `force_ask` to override host policy. If the host grants permissions strictly by tool name (e.g., allowing `memory_forget` as a whole), it cannot prompt separately for `permanent=false` vs `permanent=true`. Plugin rules instruct the agent to pass `permanent=true` only when the user explicitly requests permanently deleting a specific entry.
 - The one-time `PreToolUse` → MCP binding guards against cross-session confusion, replay, and hook failures; it does not isolate against malicious processes running under the same Windows account.
 

@@ -1,6 +1,6 @@
 {
   "name": "@local/cuenib",
-  "version": "0.3.3",
+  "version": "0.4.0",
   "private": true,
   "type": "module",
   "description": "Local long-term memory Host bundle for DeepSeek Harness on Windows.",
@@ -19,6 +19,7 @@
     "bridge.mjs",
     "scope.mjs",
     "delivery.mjs",
+    "extractor.mjs",
     "rules.md",
     "cordis.patch.yml",
     "locale/*.json",

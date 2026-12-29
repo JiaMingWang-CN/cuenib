@@ -3,7 +3,7 @@
 > **已被取代**：本文中关于 `~/.gemini/cuenib/` 路径与单宿主存储的约定已被[跨宿主共享记忆库设计规格（2026-12-26）](2026-12-26-cuenib-shared-memory-design.md)取代，正文保留作历史参考。
 
 **状态：v1 已批准，v1.3 修订稿待终审（2026-12-24）**  
-产品采用[「回笔」标志](../brand/cuenib/kit/README.md)。仅完成设计和独立实验，尚未实现插件。[实施计划](../plans/2026-12-24-cuenib.md) · [实测记录](../validation/2026-12-24-windows.md)
+产品采用[「回笔」标志](../brand/cuenib/kit/README.md)。设计时仅完成设计和独立实验；原插件随后在 v0.1.0 实现，现行共享存储与后台提取器约定以[共享记忆规格](2026-12-26-cuenib-shared-memory-design.md)和[提取器规格](2026-12-27-cuenib-decoupled-extractor-design.md)为准。[实施计划](../plans/2026-12-24-cuenib.md) · [实测记录](../validation/2026-12-24-windows.md)
 
 ## 1. 产品目标
 
